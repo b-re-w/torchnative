@@ -1,6 +1,6 @@
 # ETDEVICE: ExecuTorch on the device at `.to(device.npu)` (issue #423)
 
-Status: **R5a and R5b built, not yet graded on CI.** This note records the decisions for step R5 of the Android NPU back end
+Status: **R5a and R5b built and graded on the macOS arm64 CI gate (fork run 47334091417, 2026-12-04); the device run (R5-D, #21) is missing.** This note records the decisions for step R5 of the Android NPU back end
 and the plan that follows from them. Sections 6 and 7 are built (`et_device.py`, tested locally by
 `tests/devices/npu/test_etnpu.py`); a real device (R5-D) is not.
 
@@ -12,8 +12,8 @@ and the plan that follows from them. Sections 6 and 7 are built (`et_device.py`,
 | `executorch_rt`: runtime core, portable kernels, XNNPACK delegate, macOS arm64 and aarch64 Android | #315, #337, #350 | agrees with upstream's runtime bit for bit on macOS arm64 (S5.9, S5.12, S5.14) |
 | exir's `flatc` call replaced by the linked flatbuffers parser | #357 | byte for byte (S5.15) |
 
-What is missing is the step that joins them: `model.to(device.npu)` on Android still raises
-`NotImplementedError` in `torchnative/device/_module_to.py::_to_compiled`.
+What was missing when this note was written is the step that joins them; it is now
+`torchnative/device/_module_to.py::_lower_for_executorch` (sections 6 and 7).
 
 ## 2. Decisions
 
@@ -163,4 +163,43 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
 - **Limits, refused by name.** Batch 1; no padding; consecutive positions; `max_seq_len` positions
   (the `.to(device.npu, max_seq_len=...)` value); no sliding-window layers (upstream's recipe
   swaps them for full layers, which is wrong past the window).
+- **Cache length and delegable attention (issue #443 step 4).** Options A2, B and C were the
+  leader's choice on 2026-12-11 among agent proposals; their forms are agent proposals, not the
+  owner's words. Measured on the host, SmolLM2-135M float32, 32/32 ids each time.
+  - *A2, a growing cache.* Every decode step attends over the whole cache, and the cache was
+    `max_position_embeddings` long (8192). It now starts at `INITIAL_CACHE_LEN` (512) or the first
+    doubling that holds the prefill. A step past its end drops the program, compiles one twice as
+    long (at most `max_seq_len`) and refills it with the sequence's earlier token ids in
+    `REFILL_CHUNK`-token calls. generate #2: 2.42 -> 25.68 tok/s.
+  - *B, attention.* While exporting, `ALL_ATTENTION_FUNCTIONS["sdpa"]` is a local override
+    (removed on exit) without repeat_kv's cache-sized `expand_copy`, the per-layer mask `where` and
+    `_safe_softmax`'s guard: KV heads expanded by a `linear` with a one-hot weight, the mask made
+    additive once, a plain softmax. Other cases go to upstream's function, counted in the report's
+    `attention`. generate #2: 25.68 -> 31.53 tok/s.
+  - *C, rotary embedding.* While exporting, each modeling module's `apply_rotary_pos_emb` is one
+    whose `rotate_half` is a `linear` with a signed permutation and whose cos and sin broadcast
+    without the unsqueeze (batch 1), only after a probe gives the original's answer exactly;
+    counted in `rope`. Cache program 244 -> 215 subgraphs; generate #2 31.53 -> 32.68 tok/s.
+  - *Found:* one constant feeding two nodes of one delegate subgraph makes exir's later
+    fake-tensor run of that delegate fail (`lifted_tensor_6` is not a buffer), so each use gets
+    its own constant.
+  - *Not removed:* reshapes with a symbolic length (242 `view_copy`), `torch.matmul`'s rank-4
+    broadcast `expand_copy` (124, query-sized), the KV write (`index_put`, 60) and the per-layer
+    cache bookkeeping. Option E (the cache write in the delegate, a newly vendored kernel) is on
+    hold (leader, 2026-12-11).
+  - *D, a static decode program: measured, not built* (leader's choice D1 on 2026-12-11, among
+    agent proposals). Probe: the cache program exported with a static length of 1 (the prompt fed
+    one token per call) against today's symbolic one, the same greedy loop, load 1.4-1.8:
+    subgraphs 95 against 215, ops outside the delegate 356 against 600, first call (lowering and
+    prefill) 58.5 s against 92.3 s, decode 28.54 ms against 29.02 ms per token, a 5-token prompt
+    0.143 s against 0.034 s. Decode does not get faster: about 29 ms per token for 540 MB of float32
+    weights is about 18.6 GB/s, so decode is bound by reading the weights, not by the cuts. A static
+    decode method beside a symbolic prefill would also need both methods to share one KV arena,
+    which `executorch_rt` does not do (it allocates each method's planned memory at load_method).
+    What would move decode speed is fewer weight bytes per token (agent proposal, not confirmed).
+  - *Device rerun harness.* `scripts/devices/etnpu_stages.py` measures the stages of the Flip4
+    table of 2026-11-30 (issue #443, comment 7264281338): seconds, RSS before, at its peak and
+    after, and MemAvailable per stage, both generates against the reference ids, and the report's
+    cache fields. The script behind that table was a scratch file and is gone; this one runs on the
+    host too (no /proc there, so only the high-water mark), checked on 2026-12-11: EXIT=0, 32/32 ids.
 

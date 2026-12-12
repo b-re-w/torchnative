@@ -36,8 +36,11 @@ The shape of this module is the agent proposal (i) to (iv) of ETDEVICE section 2
   shim answers the same. The mutated buffers are serialised with their initial
   data (`et_init_buffer`, which upstream's `InitializedMutableBufferPass` sets):
   planned memory starts uninitialised, and the masked attention turned that
-  into NaN logits (measured locally). The cache holds `max_seq_len` positions;
-  batch 1, no padding, consecutive positions, else a refusal by name. The
+  into NaN logits (measured locally). The cache starts at `INITIAL_CACHE_LEN`
+  positions (or the first doubling that holds the prefill) and, when a step
+  would pass its end, is compiled again at twice the length, up to
+  `max_seq_len`, and refilled with the sequence's earlier tokens (issue #443).
+  Batch 1, no padding, consecutive positions, else a refusal by name. The
   `past_key_values` object generate passes is returned untouched: the cache
   is the program's, not that object's.
 
@@ -46,7 +49,9 @@ What is an agent proposal, not confirmed: which inputs get the symbolic length
 token ids, masks and positions), the default `max_seq_len` (the model config's
 `max_position_embeddings`, else 512), recompiling with a doubled range for a
 longer input, and falling back to static shapes when export refuses the
-symbolic one.
+symbolic one. The growing cache is the leader's choice (2026-12-11, #443 step 4
+A2) among agent proposals; its starting length and refill chunk are agent
+choices.
 
 Runtime evidence, never inferred from a right answer (AGENTS section 16): each
 program's method counters (`delegate_calls`, `operator_calls`) are read after
@@ -69,6 +74,15 @@ DELEGATE = "XnnpackBackend"
 UNIT = "CPU (ExecuTorch XNNPACK delegate)"
 VENDORED = "torchnative._vendor.executorch"
 DEFAULT_MAX_SEQ_LEN = 512
+# Issue #443 step 4, option A2 (leader, 2026-12-11; not the owner's words): the
+# KV cache program starts this long and doubles, up to max_seq_len, when a step
+# would pass its end. Every decode step attends over the whole cache, so its
+# length is the decode cost: SmolLM2-135M's 8192 against 512 measured 2.42 ->
+# 28.24 tok/s on the host (load 8 to 32, not alone).
+INITIAL_CACHE_LEN = 512
+# A grown cache is refilled with the sequence's earlier tokens in calls of at
+# most this many: each call returns logits for every token it takes.
+REFILL_CHUNK = 256
 
 
 class ExecuTorchUnsupported(NotImplementedError):
@@ -232,6 +246,31 @@ def _graph_report(ep):
     return delegated, left
 
 
+def _emit_and_load(hand):
+    """Serialise the lowered program and load it, releasing each stage first.
+
+    Issue #443 (Flip4, SmolLM2-135M float32): `_et_load` went from 1926 to
+    2554 MB RSS while the exported, edge and executorch programs were still
+    referenced by the lowering frame; `torch._C._et_load` copies the bytes it is
+    given (et.rs), so none of them is needed once the bytes exist. `hand` is a
+    one-item list holding the caller's only reference to the
+    `EdgeProgramManager`, so it can be dropped here. FX graphs hold reference
+    cycles, so a collection is what actually frees them. Returns the loaded
+    program and the byte count."""
+    import gc
+
+    import torch
+
+    et = hand.pop().to_executorch()
+    buf = et.buffer
+    del et
+    gc.collect()
+    prog = torch._C._et_load(buf)
+    nbytes = len(buf)
+    del buf
+    return prog, nbytes
+
+
 def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
     import torch
 
@@ -241,6 +280,7 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
     )
 
     record = {}
+    attention, rope = {}, {}
     bound = _bound_module(model, forward, spec, tensor_pos, consts, record)
     sample = tuple(leaves[i] for i in tensor_pos)
     seq, length = _seq_dims(leaves, tensor_pos)
@@ -263,13 +303,13 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
             # parameter, so the shapes are given per parameter, by its name
             # (a flat tuple of per-tensor specs is refused as a structure
             # mismatch; measured locally on #430 @ e4409071).
-            ep = torch.export.export(bound, sample, dynamic_shapes={"tensors": dynamic})
+            ep = _export(model, (attention, rope), bound, sample, dynamic_shapes={"tensors": dynamic})
             shapes_mode = "symbolic-seq"
         except Exception as exc:  # noqa: BLE001 - recorded, then static shapes
             export_refusal = f"{type(exc).__name__}: {str(exc)[:400]}"
             ep = None
     if ep is None:
-        ep = torch.export.export(bound, sample)
+        ep = _export(model, (attention, rope), bound, sample)
     # Read before lowering, which runs its own passes over the program.
     metas = _guards(ep, leaves, tensor_pos)
     edge = exir.to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])
@@ -280,15 +320,21 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
             f"part of this graph (ops left: {sorted(left)}), so nothing would run in "
             f"the delegate. Refusing rather than running the whole program on "
             f"ExecuTorch's portable kernels under an npu label.")
-    buf = bytes(edge.to_executorch().buffer)
-    prog = torch._C._et_load(buf)
+    # Issue #443: from here on only the bytes are needed. The exported program
+    # goes now, the edge program inside `_emit_and_load` once it is serialised.
+    del ep
+    hand = [edge]
+    del edge
+    prog, nbytes = _emit_and_load(hand)
     method = prog.load_method("forward")
     meta = dict(prog.method_meta("forward"))
     info = {
         "shapes": shapes_mode,
         "max_seq_len": max_seq_len if shapes_mode == "symbolic-seq" else None,
         "export_refusal": export_refusal,
-        "program_bytes": len(buf),
+        "attention": attention,
+        "rope": rope,
+        "program_bytes": nbytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
         "method_backends": list(meta.get("backends") or []),
@@ -370,7 +416,8 @@ def _lower_cache(model, forward, max_cache_len):
     sample = {"input_ids": torch.zeros((1, 2), dtype=torch.long),
               "cache_position": torch.arange(2, dtype=torch.long)}
     with torch.no_grad():
-        ep = torch.export.export(wrapped, (), sample, strict=False,
+        attention, rope = {}, {}
+        ep = _export(model, (attention, rope), wrapped, (), sample, strict=False,
                                  dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
     edge = exir.to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])
     lowered = edge.exported_program()
@@ -394,13 +441,17 @@ def _lower_cache(model, forward, max_cache_len):
             f"{sorted(mutated)} are not all serialised with initial data (marked: "
             f"{sorted(initialized)}); an empty mutation set means torch.export recorded none, "
             f"and the program would not keep the cache between calls.")
-    buf = bytes(edge.to_executorch().buffer)
-    prog = torch._C._et_load(buf)
+    ep = lowered = sig = node = None  # issue #443: no stage outlives its use
+    hand = [edge]
+    del edge
+    prog, nbytes = _emit_and_load(hand)
     method = prog.load_method("forward")
     meta = dict(prog.method_meta("forward"))
     info = {
         "max_cache_len": max_cache_len,
-        "program_bytes": len(buf),
+        "attention": attention,
+        "rope": rope,
+        "program_bytes": nbytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
         "method_backends": list(meta.get("backends") or []),
@@ -465,6 +516,9 @@ class ExecuTorchForward:
         self._cache = None       # R5b's cache program, compiled on the first cache call
         self._cache_next = 0     # the next position the cache program's buffers expect
         self._cache_owner = None # the past_key_values object of the sequence in the buffers
+        self._cache_len = 0      # positions the cache program holds
+        self._cache_ids = []     # the token ids of the sequence in the buffers, for a refill
+        self._cache_compiles = 0
         self.report = report
 
     def __call__(self, *args, **kwargs):
@@ -557,11 +611,14 @@ class ExecuTorchForward:
         if start + length > self._max_seq_len:
             refuse(f"holds max_seq_len={self._max_seq_len} positions and this step needs "
                    f"{start + length}; pass .to(device.npu, max_seq_len=...) with a larger value")
-        if self._cache is None:
-            self._compile_cache()
+        if start == 0:
+            self._cache_ids = []
+        if self._cache is None or start + length > self._cache_len:
+            self._grow_cache(start, length)
         logits = self._cache.method.execute([ids.contiguous(), pos.contiguous()])[0]
         self._cache_next = start + length
         self._cache_owner = past
+        self._cache_ids.append(ids.detach().clone())
         info = self._cache.info
         info["calls"].append([length, start])
         info["counters"] = dict(self._cache.method.counters())
@@ -572,16 +629,54 @@ class ExecuTorchForward:
 
         return CausalLMOutputWithPast(logits=logits, past_key_values=bound.get("past_key_values"))
 
-    def _compile_cache(self):
+    def _grow_cache(self, start, length):
+        """Compile the cache program long enough for positions up to
+        `start + length`, and refill it with the sequence's tokens before `start`.
+
+        The length doubles from `INITIAL_CACHE_LEN` (or from the current one)
+        until it holds the step, and a call's tokens fit the program's symbolic
+        range, which is one shorter; at most `max_seq_len`. The old program is
+        dropped before the new one is lowered: the lowering's peak is the
+        device's limit (issue #443), and the old buffers cannot be copied over,
+        so the refill recomputes them from the token ids."""
+        import torch
+
+        n = self._cache_len or int(INITIAL_CACHE_LEN)
+        while n < start + length or length > n - 1:
+            n *= 2
+        n = min(n, self._max_seq_len)
+        history = torch.cat(self._cache_ids, dim=1) if (start and self._cache_ids) else None
+        if start and (history is None or history.shape[1] != start):
+            raise ExecuTorchUnsupported(
+                f"nn.Module.to(torchnative.device.npu): the KV cache must grow at position {start} "
+                f"but holds the token ids of {0 if history is None else history.shape[1]} positions; "
+                f"refusing rather than refilling it wrongly.")
+        self._cache = None
+        self._compile_cache(n)
+        if history is None:
+            return
+        chunk = max(1, min(int(REFILL_CHUNK), n - 1))
+        calls = 0
+        for lo in range(0, start, chunk):
+            part = history[:, lo:lo + chunk].contiguous()
+            where = torch.arange(lo, lo + part.shape[1], dtype=torch.long)
+            self._cache.method.execute([part, where])
+            calls += 1
+        self.report.setdefault("cache_refills", []).append([start, calls])
+
+    def _compile_cache(self, max_cache_len):
         holders = [k for k, v in self._model.__dict__.items() if v is self.report]
         try:
-            program = _lower_cache(self._model, self._forward, self._max_seq_len)
+            program = _lower_cache(self._model, self._forward, max_cache_len)
         finally:
             for k in holders:
                 self._model.__dict__[k] = self.report
         self._cache = program
+        self._cache_len = max_cache_len
+        self._cache_compiles += 1
         self.report["cache"] = program.info
-        self.report["compiles"] = len(self.programs) + 1
+        self.report.setdefault("cache_lens", []).append(max_cache_len)
+        self.report["compiles"] = len(self.programs) + self._cache_compiles
         if program.info["left_outside_delegate"]:
             self.report["fully_delegated"] = False
             left = ", ".join(f"{k} x{v}" for k, v in sorted(program.info["left_outside_delegate"].items()))
@@ -613,7 +708,7 @@ class ExecuTorchForward:
                 self._model.__dict__[k] = self.report
         self.programs.append(program)
         self.report["programs"].append(program.info)
-        self.report["compiles"] = len(self.programs) + (self._cache is not None)
+        self.report["compiles"] = len(self.programs) + self._cache_compiles
         if program.info["left_outside_delegate"]:
             self.report["fully_delegated"] = False
             left = ", ".join(f"{k} x{v}" for k, v in sorted(program.info["left_outside_delegate"].items()))
@@ -643,6 +738,355 @@ class ExecuTorchForward:
         return out
 
 
+def _rmsnorm_eps(mod):
+    for attr in ("variance_epsilon", "eps"):
+        val = getattr(mod, attr, None)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return float(val)
+    return None
+
+
+def _rmsnorm_refusal(mod, eps):
+    """`None` if the leaf computes `weight * f(x * rsqrt(mean(x^2, -1) + eps))`
+    (accumulated in float32), else why not. The same probe and tolerance as
+    `intelnpu._rmsnorm_refusal` (64 ulp of the weight's dtype times the scale,
+    and the probe must tell RMSNorm from a mean-subtracting LayerNorm)."""
+    import torch
+
+    w = mod.weight
+    if not w.dtype.is_floating_point:
+        return f"`weight` has dtype {w.dtype}"
+    if getattr(mod, "bias", None) is not None:
+        return "it has a `bias`"
+    hidden = int(w.shape[0])
+    probe = (torch.sin(torch.arange(6 * hidden, dtype=torch.float32) * 0.41 + 0.3)
+             * 1.5 + 0.5).reshape(2, 3, hidden).to(w.dtype)
+    try:
+        with torch.no_grad():
+            got = mod(probe)
+            pf = probe.to(torch.float32)
+            ref = (pf * torch.rsqrt(pf.pow(2).mean(-1, keepdim=True) + eps)).to(w.dtype) * w
+            c = pf - pf.mean(-1, keepdim=True)
+            ln = (c * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + eps)).to(w.dtype) * w
+    except Exception as exc:  # noqa: BLE001
+        return f"a probe call raised {type(exc).__name__}: {exc}"
+    if tuple(getattr(got, "shape", ())) != tuple(ref.shape):
+        return f"it returned shape {tuple(getattr(got, 'shape', ()))}, not {tuple(ref.shape)}"
+    tol = 64 * float(torch.finfo(w.dtype).eps) * max(float(ref.abs().max()), 1e-30)
+    if not float((ref - ln).abs().max()) > 10 * tol:
+        return "the probe cannot tell it from a mean-subtracting LayerNorm"
+    err = float((got.to(ref.dtype) - ref).abs().max())
+    if not err <= tol:
+        return f"it differs from x * rsqrt(mean(x^2) + eps) * weight by {err:.3e} (tolerance {tol:.3e})"
+    return None
+
+
+def _delegable_rmsnorm_forward(mod, eps):
+    """The leaf's arithmetic in ops XNNPACK's partitioner takes under a symbolic
+    sequence length.
+
+    Issue #443, measured on SmolLM2-135M (host, 2026-12-11): the leaf's
+    `pow(2).mean(-1, keepdim=True) + eps` left two cuts in every norm: XNNPACK
+    takes `mean.dim` only on rank 4 over dims (2, 3) (`MeanDimConfig`), and
+    `add.Scalar` has no XNNPACK config at all. A rank-4 view does not help,
+    because a reshape with a symbolic size is refused too (`ViewCopyConfig`).
+    So the mean of `x * x` over the last axis is a `linear` with a `[1, H]`
+    weight of `1/H`, and eps is a one-element tensor (`add.Tensor`). Both
+    constants are float32, as the leaf's own accumulation is."""
+    import torch
+
+    width = int(mod.weight.shape[0])
+    inv_width = torch.full((1, width), 1.0 / width, dtype=torch.float32)
+    eps_t = torch.tensor([eps], dtype=torch.float32)
+
+    def forward(hidden_states):
+        dtype = hidden_states.dtype
+        h = hidden_states.to(torch.float32)
+        var = torch.nn.functional.linear(h * h, inv_width)
+        return mod.weight * (h * torch.rsqrt(var + eps_t)).to(dtype)
+
+    return forward
+
+
+def _export(model, stats, *args, **kwargs):
+    """`torch.export.export`, with transformers' sdpa attention and rotary
+    embedding swapped for delegable ones while it traces; `stats` is the
+    (attention, rope) pair of dicts that get this trace's counts."""
+    import torch
+
+    attention, rope = stats
+    with _DelegableAttention(model, attention), _DelegableRope(model, rope):
+        return torch.export.export(*args, **kwargs)
+
+
+class _DelegableRope:
+    """Issue #443 step 4, option C (leader, 2026-12-11; the form is an agent
+    proposal). transformers' `apply_rotary_pos_emb` reaches the program as
+    `rotate_half`'s two `slice_copy` per tensor, refused under a symbolic
+    length, and the non-trailing `unsqueeze(1)` of cos and sin (120 slices and
+    60 unsqueezes in SmolLM2-135M, measured on the host 2026-12-11).
+
+    While exporting, each modeling module that defines `apply_rotary_pos_emb`
+    and holds one of the model's submodules gets this instance in its place
+    (restored on exit), only if a probe on real tensors gives the original's
+    answer exactly; a module whose rotary differs (partial, interleaved, other
+    arguments) keeps its own and is named in `refused`. The same arithmetic:
+    `rotate_half(x)` is `linear(x, R)` with `R` the signed permutation it
+    applies, and cos and sin broadcast from `[1, s, d]` to `[1, h, s, d]`
+    without the unsqueeze, which is the same only for batch 1; another batch,
+    `unsqueeze_dim` or rank goes to the original and is counted."""
+
+    def __init__(self, model, stats):
+        import sys
+
+        import torch
+
+        self.stats = stats
+        self.rot = {}
+        cfg = getattr(model, "config", None)
+        cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+        dims = set()
+        for mod in model.modules():
+            dim = getattr(mod, "head_dim", None)
+            if isinstance(dim, int) and dim > 0 and dim % 2 == 0:
+                dims.add(dim)
+        dim = getattr(cfg, "head_dim", None)
+        if isinstance(dim, int) and dim > 0 and dim % 2 == 0:
+            dims.add(dim)
+        for d in dims:
+            half = d // 2
+            r = torch.zeros((d, d), dtype=torch.float32)
+            for i in range(half):
+                r[i, i + half] = -1.0
+                r[i + half, i] = 1.0
+            # one constant for q and one for k (see _DelegableAttention)
+            self.rot[d] = (r, r.clone())
+        names = {type(m).__module__ for m in model.modules()}
+        self.targets = [sys.modules[n] for n in sorted(names)
+                        if n in sys.modules and callable(getattr(sys.modules[n], "apply_rotary_pos_emb", None))]
+        self.saved = []
+
+    def _probe(self, original):
+        """`None` if this computes the original's answer on a probe, else why not."""
+        import torch
+
+        if not self.rot:
+            return "no head_dim"
+        for d in self.rot:
+            q = torch.sin(torch.arange(2 * 3 * d, dtype=torch.float32) * 0.37 + 0.1).reshape(1, 2, 3, d)
+            k = torch.cos(torch.arange(2 * 3 * d, dtype=torch.float32) * 0.23 + 0.4).reshape(1, 2, 3, d)
+            ang = torch.arange(3 * d, dtype=torch.float32).reshape(1, 3, d) * 0.11
+            try:
+                want = original(q, k, torch.cos(ang), torch.sin(ang))
+            except Exception as exc:  # noqa: BLE001 - a different signature is a reason
+                return f"the original raised {type(exc).__name__} on the probe"
+            got = self._apply(q, k, torch.cos(ang), torch.sin(ang))
+            if not (isinstance(want, tuple) and len(want) == 2
+                    and all(torch.equal(w, g) for w, g in zip(want, got))):
+                return f"the probe's answer differs at head_dim {d}"
+        return None
+
+    def _apply(self, q, k, cos, sin):
+        import torch
+
+        r_q, r_k = self.rot[q.shape[-1]]
+        q_embed = q * cos + torch.nn.functional.linear(q, r_q) * sin
+        k_embed = k * cos + torch.nn.functional.linear(k, r_k) * sin
+        return q_embed, k_embed
+
+    def __enter__(self):
+        self.stats.clear()
+        self.stats.update({"delegable": 0, "fallback": {}, "swapped": [], "refused": {}})
+        for ns in self.targets:
+            original = ns.apply_rotary_pos_emb
+            why = self._probe(original)
+            if why is not None:
+                self.stats["refused"][ns.__name__] = why
+                continue
+            self.saved.append((ns, original))
+            ns.apply_rotary_pos_emb = self._wrap(original)
+            self.stats["swapped"].append(ns.__name__)
+        return self
+
+    def __exit__(self, *exc):
+        for ns, original in self.saved:
+            ns.apply_rotary_pos_emb = original
+        self.saved = []
+        return False
+
+    def _wrap(self, original):
+        def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1, **kwargs):
+            why = None
+            if kwargs or unsqueeze_dim != 1:
+                why = "arguments"
+            elif q.dim() != 4 or k.dim() != 4 or cos.dim() != 3 or sin.dim() != 3:
+                why = "rank"
+            elif cos.shape[0] != 1 or q.shape[0] != 1:
+                why = "batch"
+            elif q.shape[-1] not in self.rot or k.shape[-1] != q.shape[-1]:
+                why = "head_dim"
+            if why is not None:
+                self.stats["fallback"][why] = self.stats["fallback"].get(why, 0) + 1
+                return original(q, k, cos, sin, unsqueeze_dim, **kwargs)
+            self.stats["delegable"] += 1
+            return self._apply(q, k, cos, sin)
+
+        return apply_rotary_pos_emb
+
+
+class _DelegableAttention:
+    """Issue #443 step 4, option B (leader, 2026-12-11; the form is an agent
+    proposal). transformers' `sdpa_attention_forward` reaches the program as
+    repeat_kv's `expand_copy`, the bool mask's `where` in every layer and
+    `_safe_softmax`'s guard (`eq`, `any`, `logical_not`, `full_like`,
+    `where`): XNNPACK has a config for none of them, so every layer's attention
+    left the delegate, and the expand copied the whole cache (18.9 MB per copy
+    in SmolLM2-135M at 8192 positions). Measured on the host, 2026-12-11.
+
+    While exporting, the shared `ALL_ATTENTION_FUNCTIONS["sdpa"]` is this
+    instance (a local override on that one object, removed on exit; a model
+    with its own interface object keeps upstream's). The same arithmetic in ops
+    XNNPACK takes: the KV heads expanded by a `linear` with a one-hot weight,
+    the bool mask made additive once per program and added, a plain softmax
+    (a causal row always sees its own position, so `_safe_softmax`'s all-masked
+    guard cannot fire), the scale a tensor `mul`. Anything else goes to
+    upstream's function and is counted by reason: no mask, dropout, a dtype but
+    float32, position bias, a sliding window, softcap, attention sinks,
+    `output_attentions`, an unexpected head count or scale. Constants are made
+    here, before the trace, so export lifts them instead of tracing their
+    construction."""
+
+    def __init__(self, model, stats):
+        import math
+
+        import torch
+
+        self.stats = stats
+        cfg = getattr(model, "config", None)
+        cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+        n_q = getattr(cfg, "num_attention_heads", None)
+        n_kv = getattr(cfg, "num_key_value_heads", None) or n_q
+        self.heads = (n_q, n_kv)
+        self.expand = None
+        if n_q and n_kv and n_q % n_kv == 0 and n_q != n_kv:
+            rep = n_q // n_kv
+            one_hot = torch.tensor([[1.0 if h // rep == g else 0.0 for g in range(n_kv)]
+                                    for h in range(n_q)], dtype=torch.float32)
+            # One constant per use: a constant feeding two nodes of one delegate
+            # subgraph made exir's later fake-tensor run of that delegate fail
+            # ("lifted_tensor_6 is not a buffer"; the rotary swap, 2026-12-11).
+            self.expand = (one_hot, one_hot.clone())
+        scales = set()
+        for mod in model.modules():
+            val = getattr(mod, "scaling", None)
+            if isinstance(val, float):
+                scales.add(val)
+            dim = getattr(mod, "head_dim", None)
+            if isinstance(dim, int) and dim > 0:
+                scales.add(1.0 / math.sqrt(dim))
+        self.scales = {v: torch.tensor(v, dtype=torch.float32) for v in scales}
+        self.zero = torch.tensor(0.0, dtype=torch.float32)
+        self.ninf = torch.tensor(float("-inf"), dtype=torch.float32)
+        self.masks = {}
+        self.saved = None
+
+    def __enter__(self):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        self.stats.clear()
+        self.stats.update({"delegable": 0, "fallback": {}})
+        local = ALL_ATTENTION_FUNCTIONS._local_mapping
+        self.saved = ("sdpa" in local, local.get("sdpa"))
+        self.upstream = ALL_ATTENTION_FUNCTIONS["sdpa"]
+        ALL_ATTENTION_FUNCTIONS["sdpa"] = self
+        return self
+
+    def __exit__(self, *exc):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        had, old = self.saved
+        if had:
+            ALL_ATTENTION_FUNCTIONS["sdpa"] = old
+        else:
+            del ALL_ATTENTION_FUNCTIONS["sdpa"]
+        self.masks.clear()
+        return False
+
+    def _why_not(self, query, key, mask, dropout, scale, kwargs):
+        import torch
+
+        if mask is None:
+            return "no mask"
+        if dropout:
+            return "dropout"
+        if query.dtype != torch.float32 or key.dtype != torch.float32:
+            return "dtype"
+        for name in ("position_bias", "sliding_window", "softcap", "s_aux"):
+            if kwargs.get(name) is not None:
+                return name
+        if kwargs.get("output_attentions"):
+            return "output_attentions"
+        if query.dim() != 4 or mask.dim() != 4 or (query.shape[1], key.shape[1]) != self.heads:
+            return "heads"
+        if scale not in self.scales:
+            return "scale"
+        if mask.dtype not in (torch.bool, torch.float32):
+            return "mask dtype"
+        return None
+
+    def __call__(self, module, query, key, value, attention_mask, dropout=0.0, scaling=None,
+                 is_causal=None, **kwargs):
+        import math
+
+        import torch
+
+        scale = scaling if scaling is not None else 1.0 / math.sqrt(query.shape[-1])
+        why = self._why_not(query, key, attention_mask, dropout, scale, kwargs)
+        if why is not None:
+            self.stats["fallback"][why] = self.stats["fallback"].get(why, 0) + 1
+            return self.upstream(module, query, key, value, attention_mask, dropout=dropout,
+                                 scaling=scaling, is_causal=is_causal, **kwargs)
+        self.stats["delegable"] += 1
+        if self.expand is not None:
+            # [b, kv, L, d] -> [b, L, d, kv] @ one-hot^T -> [b, L, d, q] -> [b, q, L, d]
+            key = torch.nn.functional.linear(key.permute(0, 2, 3, 1), self.expand[0]).permute(0, 3, 1, 2)
+            value = torch.nn.functional.linear(value.permute(0, 2, 3, 1), self.expand[1]).permute(0, 3, 1, 2)
+        held = self.masks.get(id(attention_mask))
+        if held is None or held[0] is not attention_mask:
+            add = (torch.where(attention_mask, self.zero, self.ninf)
+                   if attention_mask.dtype == torch.bool else attention_mask)
+            held = (attention_mask, add)
+            self.masks[id(attention_mask)] = held
+        scores = torch.matmul(query, key.transpose(-1, -2)) * self.scales[scale] + held[1]
+        probs = torch.softmax(scores, dim=-1)
+        out = torch.matmul(probs, value)
+        return out.transpose(1, 2).contiguous(), None
+
+
+def _swap_rmsnorm_leaves(model):
+    """Give every RMSNorm leaf the delegable forward; return the names swapped.
+
+    A leaf qualifies by shape (no children, class name ending in `RMSNorm`, a
+    1-D `weight`, a float `variance_epsilon`/`eps`) and then by a probe that
+    it computes RMSNorm (`_rmsnorm_refusal`). The forward is set on the
+    instance, so parameters, `state_dict()` and the module tree are untouched;
+    a leaf the probe rejects keeps its own forward."""
+    swapped = []
+    for name, mod in model.named_modules():
+        # The root's forward becomes `ExecuTorchForward` itself.
+        if mod is model or list(mod.named_children()) or not type(mod).__name__.endswith("RMSNorm"):
+            continue
+        w = getattr(mod, "weight", None)
+        eps = _rmsnorm_eps(mod)
+        if w is None or not hasattr(w, "dim") or w.dim() != 1 or eps is None:
+            continue
+        if "forward" in mod.__dict__ or _rmsnorm_refusal(mod, eps) is not None:
+            continue
+        mod.forward = _delegable_rmsnorm_forward(mod, eps)
+        swapped.append(name)
+    return swapped
+
+
 def _compile_model(model, *, max_seq_len=None):
     """Swap `model.forward` for an `ExecuTorchForward`; return `(model, report)`.
 
@@ -669,5 +1113,6 @@ def _compile_model(model, *, max_seq_len=None):
         "programs": [],
     }
     model.eval()
+    report["rmsnorm_leaves"] = len(_swap_rmsnorm_leaves(model))
     model.forward = ExecuTorchForward(model, report, max_seq_len)
     return model, report

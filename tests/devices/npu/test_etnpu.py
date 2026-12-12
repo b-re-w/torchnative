@@ -46,6 +46,14 @@ against upstream's eager DynamicCache.
   cache recomputed by full forwards, or not restarted, fails here.
 * `test_what_the_cache_path_does_not_do_is_refused_by_name`: batch 2, a padded mask,
   a generate past `max_seq_len`, and an option the backend does not take.
+* `test_the_lowering_stages_are_released_before_the_program_is_loaded` (issue #443):
+  `_lower` runs on stand-in stages that each hold a reference cycle; a stage still
+  referenced when `torch._C._et_load` runs (a kept local, a dropped `del`, a missing
+  `gc.collect()`) fails, naming it.
+* `test_the_partitions_are_deepcopied_one_at_a_time_for_preprocess` (issue #443):
+  exir's `lower_all_submodules_to_backend` with a probe backend; upstream's eager list
+  of deep copies keeps every earlier copy alive and fails, and handing `preprocess`
+  the partition itself instead of a copy fails.
 
 **What this suite cannot find.** Whether a real Android device runs it (R5-D, the
 Galaxy Tab, #21). Real checkpoints (the tiny model has the real architecture, not
@@ -127,18 +135,20 @@ def gen():
                            do_sample=False, use_cache=False)
     return y[0].tolist()
 
-def gen_cache():
+def gen_cache(m=None):
     """Greedy generate with the KV cache (R5b): tokens and each step's logits."""
     x = ids(7)
     with torch.no_grad():
-        y = model.generate(input_ids=x, attention_mask=torch.ones_like(x), max_new_tokens=8,
+        y = (m or model).generate(input_ids=x, attention_mask=torch.ones_like(x), max_new_tokens=8,
                            do_sample=False, use_cache=True, output_logits=True,
                            return_dict_in_generate=True)
     return y.sequences[0].tolist(), [step[0].tolist() for step in y.logits]
 
 if args["shim"]:
+    import copy
     import torchnative.device as D
     from torchnative.export import et_device
+    grow = copy.deepcopy(model)  # the same weights, for the growing cache below
     os.environ["TORCHNATIVE_DEVICE_HOST"] = "android"
     res = D.npu.resolve()
     out["resolution"] = res.as_dict()
@@ -163,6 +173,7 @@ if args["shim"]:
 
     back = model.to(D.npu, max_seq_len=16)
     out["same_object"] = back is model
+    out["rmsnorm_leaves"] = model.torchnative_offload.get("rmsnorm_leaves")
     out["unit"] = model.torchnative_offload["unit"]
     out["logits7"] = logits(7).float().tolist()
     out["logits11"] = logits(11).float().tolist()
@@ -200,6 +211,21 @@ if args["shim"]:
     except TypeError as exc:
         refusals["precision"] = str(exc)
     out["refusals"] = refusals
+    # Issue #443 step 4 (A2): the cache program starts small and, when a step
+    # would go past it, is compiled at twice the length and refilled with the
+    # sequence's tokens. Small knobs so a 15-token generate grows once and
+    # refills in several chunks.
+    et_device.INITIAL_CACHE_LEN = 8
+    et_device.REFILL_CHUNK = 3
+    grow.to(D.npu, max_seq_len=32)
+    out["grow_tokens"], out["grow_logits"] = gen_cache(grow)
+    out["grow_tokens_again"], _ = gen_cache(grow)
+    off = grow.torchnative_offload
+    out["grow_report"] = json.loads(json.dumps({k: off.get(k) for k in (
+        "compiles", "cache_lens", "cache_refills", "cache")}))
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    out["sdpa_restored"] = ALL_ATTENTION_FUNCTIONS["sdpa"] is sdpa_attention_forward
 else:
     out["logits7"] = logits(7).float().tolist() if dtype != torch.float64 else logits(7).tolist()
     out["logits11"] = logits(11).float().tolist() if dtype != torch.float64 else logits(11).tolist()
@@ -418,6 +444,113 @@ def test_the_cache_program_prefills_once_then_decodes_one_token_per_step():
           f"{cache['counters']['delegate_calls']['XnnpackBackend']}")
 
 
+def test_the_cache_starts_small_and_grows_by_recompiling_and_refilling():
+    """Issue #443 step 4, option A2 (leader, 2026-12-11): a cache as long as
+    `max_position_embeddings` (8192 in SmolLM2-135M) made every decode step
+    attend over all of it; 512 positions measured 2.42 -> 28.24 tok/s on the
+    host. The cache program now starts at `INITIAL_CACHE_LEN` (or the first
+    doubling that fits the prefill) and, when a step would pass its end, is
+    compiled at twice the length (up to `max_seq_len`) and refilled by running
+    the sequence's earlier tokens through it in `REFILL_CHUNK`-token calls.
+    Here 8 -> 16 at position 8: tokens and every step's logits still agree
+    with upstream, and the second generate reuses the grown program."""
+    if not _need_runtime():
+        return
+    shim, up, up64 = _side(True, "float32"), _side(False, "float32"), _side(False, "float64")
+    assert shim["grow_tokens"] == up["cache_tokens"], (shim["grow_tokens"], up["cache_tokens"])
+    assert shim["grow_tokens_again"] == up["cache_tokens"], shim["grow_tokens_again"]
+    assert len(shim["grow_logits"]) == len(up["cache_logits"]) == 8, len(shim["grow_logits"])
+    worst = 0.0
+    for step, (a, u, u64) in enumerate(zip(shim["grow_logits"], up["cache_logits"], up64["cache_logits"])):
+        bound, tol, own, scale = _bound(u, u64)
+        dist = max(abs(x - y) for x, y in zip(a, u))
+        assert dist <= bound, f"step {step}: {dist:.3e} > bound {bound:.3e} (p90 {tol:.3e}, scale {scale:.3e})"
+        worst = max(worst, dist / bound)
+    rep = shim["grow_report"]
+    assert rep["cache_lens"] == [8, 16], rep["cache_lens"]
+    assert rep["compiles"] == 2, rep["compiles"]
+    # positions 0..7 refilled in calls of 3, 3 and 2 tokens before position 8 ran
+    assert rep["cache_refills"] == [[8, 3]], rep["cache_refills"]
+    cache = rep["cache"]
+    assert cache["max_cache_len"] == 16, cache
+    assert cache["calls"] == ([[1, 8 + k] for k in range(6)] + [[7, 0]]
+                              + [[1, 7 + k] for k in range(7)]), cache["calls"]
+    print(f"ok   etnpu: the cache grew 8 -> 16 at position 8, refilled 8 tokens in 3 calls; tokens "
+          f"agree twice, 8 steps' logits within the derived bound (worst {worst:.2f} of it)")
+
+
+def test_attention_runs_in_delegable_ops_in_the_cache_program():
+    """Issue #443 step 4, option B (leader, 2026-12-11). transformers' sdpa
+    attention reached the program as repeat_kv's `expand_copy` (in SmolLM2-135M
+    180 copies of 18.9 MB per step), the bool mask's `where` per layer, and
+    `_safe_softmax`'s guard (`eq`, `any`, `logical_not`, `full_like`, `where`),
+    none of which XNNPACK takes. While exporting, `.to(npu)` uses one written in
+    ops it takes: the KV heads expanded by a `linear` with a one-hot weight,
+    the mask made additive once per program, a plain softmax (a causal row
+    always sees its own position, so the guard cannot fire). Logit agreement
+    is the other cache tests' job; this checks the ops and the count.
+
+    What B cannot remove: `torch.matmul` on rank 4 still decomposes into a
+    broadcast `expand_copy` of each operand and reshapes to the 3-D `bmm`
+    XNNPACK takes, refused under a symbolic length. Those expands are
+    query-sized (one token while decoding), not cache-sized: 4 per layer, plus
+    4 outside the layers (rotary and mask) in this model. Before B there were
+    16 here, repeat_kv's 2 per layer among them (measured 2026-12-11)."""
+    if not _need_runtime():
+        return
+    cache = _side(True, "float32")["cache"]
+    left = cache["left_outside_delegate"]
+    for op in ("aten.any.dim", "aten.eq.Scalar", "aten.full_like.default", "aten.logical_not.default"):
+        assert op not in left, f"{op} left outside the delegate: {left}"
+    assert left.get("aten.expand_copy.default", 0) <= 4 * 2 + 4, f"repeat_kv's expand is back: {left}"
+    assert left.get("aten.where.self", 0) <= 1, f"more than the one mask conversion: {left}"
+    att = cache["attention"]
+    assert att == {"delegable": 2, "fallback": {}}, att
+    assert _side(True, "float32")["sdpa_restored"], "the attention override outlived the export"
+    print(f"ok   etnpu: both layers' attention in delegable ops; outside the delegate: {left}")
+
+
+def test_the_rotary_embedding_runs_in_delegable_ops_in_the_cache_program():
+    """Issue #443 step 4, option C (leader, 2026-12-11). transformers'
+    `apply_rotary_pos_emb` reached the program as `rotate_half`'s two
+    `slice_copy` per tensor (refused under a symbolic length) and the
+    non-trailing `unsqueeze` of cos and sin: 120 slices and 60 unsqueezes in
+    SmolLM2-135M. While exporting, the modeling module's function is one whose
+    `rotate_half` is a `linear` with a signed permutation and whose cos and sin
+    broadcast without the unsqueeze (batch 1), after a probe shows it computes
+    what the original does. Here the cache program keeps only the logits
+    slice, and both layers took the delegable form."""
+    if not _need_runtime():
+        return
+    cache = _side(True, "float32")["cache"]
+    left = cache["left_outside_delegate"]
+    assert left.get("aten.slice_copy.Tensor", 0) <= 1, f"rotate_half's slices are back: {left}"
+    rope = cache["rope"]
+    assert rope["delegable"] == 2 and rope["fallback"] == {}, rope
+    assert rope["swapped"] == ["transformers.models.qwen3.modeling_qwen3"] and rope["refused"] == {}, rope
+    print(f"ok   etnpu: both layers' rotary embedding in delegable ops; outside the delegate: {left}")
+
+
+def test_every_rmsnorm_mean_runs_in_the_delegate():
+    """Issue #443: an RMSNorm's `pow(2).mean(-1) + eps` stayed on ExecuTorch's
+    portable kernels (XNNPACK takes `mean.dim` only on rank 4 over dims (2, 3),
+    and `add.Scalar` has no config), cutting every layer's delegate chain: 61
+    cuts in SmolLM2-135M. `.to(npu)` swaps each RMSNorm leaf, after a probe
+    shows it is one, for the same arithmetic as a `linear` with a `1/H` weight
+    and a tensor eps. Logit agreement is the other tests' job."""
+    if not _need_runtime():
+        return
+    rec = _side(True, "float32")
+    first, cache = rec["programs"][0], rec["cache"]
+    assert rec["rmsnorm_leaves"] == 2 * 4 + 1, rec["rmsnorm_leaves"]
+    for name, info in (("forward", first), ("cache", cache)):
+        left = info["left_outside_delegate"]
+        assert "aten.mean.dim" not in left, f"{name}: mean.dim left outside the delegate: {left}"
+        assert "aten.rsqrt.default" not in left, f"{name}: rsqrt left outside the delegate: {left}"
+    print(f"ok   etnpu: {rec['rmsnorm_leaves']} RMSNorm leaves swapped; no mean.dim outside the "
+          f"delegate ({first['delegated_subgraphs']} / {cache['delegated_subgraphs']} subgraphs)")
+
+
 def test_what_the_cache_path_does_not_do_is_refused_by_name():
     if not _need_runtime():
         return
@@ -427,6 +560,217 @@ def test_what_the_cache_path_does_not_do_is_refused_by_name():
     assert "past_the_cache" in ref and "max_seq_len" in ref["past_the_cache"], ref
     assert "precision" in ref and "executorch" in ref["precision"], ref
     print("ok   etnpu: batch 2, a padded mask, a generate past the cache and precision= refuse by name")
+
+
+def _need_vendored_tree():
+    if not os.path.isfile(os.path.join(_VENDOR_DIR, "torch", "__init__.py")):
+        _skip.skip("no vendored torch tree")
+        return False
+    return True
+
+
+def test_the_lowering_stages_are_released_before_the_program_is_loaded():
+    """Issue #443: on the Flip4 `_et_load` went 1926 -> 2554 MB with the exported,
+    edge and executorch programs still referenced by `_lower`'s frame. Each stage
+    here is a stand-in holding a reference cycle, so only `del` plus a collection
+    frees it; at `_et_load` time none may be alive."""
+    if not _need_vendored_tree():
+        return
+    import weakref
+
+    import torch
+
+    from torchnative._vendor.executorch import exir
+    from torchnative.export import et_device
+
+    assert hasattr(torch._C, "_aten_implemented"), "the shim, not upstream"
+    refs, seen = {}, {}
+
+    def executorch_call_delegate():
+        pass
+
+    class _Node:
+        op = "call_function"
+        target = executorch_call_delegate
+
+    class _Graph:
+        nodes = [_Node()]
+
+    class _Stage:
+        def __init__(self, name):
+            self.cycle = self   # only the cycle collector frees this
+            refs[name] = weakref.ref(self)
+
+    class _EP(_Stage):
+        class graph:  # noqa: N801 - ExportedProgram's attribute names
+            nodes = []
+
+        class graph_signature:  # noqa: N801
+            user_inputs = []
+
+        range_constraints = {}
+
+    class _ET(_Stage):
+        buffer = b"\x00" * 64
+
+    class _Edge(_Stage):
+        def exported_program(self):
+            return type("_Lowered", (), {"graph": _Graph()})()
+
+        def to_executorch(self):
+            return _ET("executorch")
+
+    class _Prog:
+        def load_method(self, name):
+            return object()
+
+        def method_meta(self, name):
+            return {"backends": ["XnnpackBackend"]}
+
+    def fake_export(mod, args, **kwargs):
+        mod(*args)   # fills the output record `_bound_module` keeps
+        return _EP("exported")
+
+    def fake_lower(ep, partitioner=None):
+        return _Edge("edge")
+
+    def fake_load(buf):
+        # No collection here: freeing the cycles is `_lower`'s job, and a
+        # collection in the probe would hide a missing one there.
+        seen.update({name: r() is not None for name, r in refs.items()})
+        seen["bytes"] = len(buf)
+        return _Prog()
+
+    old_export, old_lower = torch.export.export, exir.to_edge_transform_and_lower
+    old_load = getattr(torch._C, "_et_load", None)
+    torch.export.export, exir.to_edge_transform_and_lower = fake_export, fake_lower
+    torch._C._et_load = fake_load
+    try:
+        model = torch.nn.Linear(3, 2)
+        x = torch.ones(2, 3)
+        leaves, spec, tensor_pos, consts = et_device._flatten_call((x,), {})
+        with torch.no_grad():
+            prog = et_device._lower(model, model.forward, leaves, spec, tensor_pos, consts, 16)
+    finally:
+        torch.export.export, exir.to_edge_transform_and_lower = old_export, old_lower
+        if old_load is None:
+            del torch._C._et_load
+        else:
+            torch._C._et_load = old_load
+    assert set(seen) == {"exported", "edge", "executorch", "bytes"}, seen
+    alive = sorted(k for k in ("exported", "edge", "executorch") if seen[k])
+    assert not alive, f"still referenced when _et_load ran: {alive}"
+    assert seen["bytes"] == 64 and prog.info["program_bytes"] == 64, (seen, prog.info)
+    print("ok   etnpu: the exported, edge and executorch programs are released before _et_load")
+
+
+def test_the_partitions_are_deepcopied_one_at_a_time_for_preprocess():
+    """Issue #443: exir's `lower_all_submodules_to_backend` built a list of deep
+    copies of every partition (weights included) before preprocessing any, so
+    all 333 copies of SmolLM2's partitions were alive at once. Each must be a
+    deep copy (a backend may change the graph) made when it is read."""
+    if not _need_vendored_tree():
+        return
+    import weakref
+
+    import torch
+
+    from torchnative._vendor.executorch.exir.backend import backend_api
+    from torchnative._vendor.executorch.exir.backend.backend_details import BackendDetails
+
+    assert hasattr(torch._C, "_aten_implemented"), "the shim, not upstream"
+    n = 4
+    got = []
+
+    class _Payload:
+        def __init__(self, k):
+            self.k = k
+            self.weights = bytes(1024)
+
+    class _CallNode:
+        def __init__(self, k):
+            self.meta = {"submodule_program": _Payload(k), "compile_spec": []}
+
+    class _Done(Exception):
+        pass
+
+    class A443ProbeBackend(BackendDetails):
+        @staticmethod
+        def preprocess(edge_program, compile_specs):
+            got.append({"ref": weakref.ref(edge_program), "k": edge_program.k,
+                        "original": edge_program is nodes[len(got)].meta["submodule_program"],
+                        "earlier_alive": sum(1 for r in got if r["ref"]() is not None)})
+            if len(got) == n:
+                raise _Done()
+            return None
+
+    nodes = [_CallNode(k) for k in range(n)]
+    try:
+        backend_api.lower_all_submodules_to_backend("A443ProbeBackend", {"forward": nodes},
+                                                    {"forward": None})
+    except _Done:
+        pass
+    assert [r["k"] for r in got] == list(range(n)), [r["k"] for r in got]
+    assert not any(r["original"] for r in got), "preprocess received the partition itself, not a copy"
+    worst = max(r["earlier_alive"] for r in got)
+    assert worst <= 1, f"{worst} earlier partition copies alive while preprocessing the last"
+    print(f"ok   etnpu: {n} partitions deepcopied one at a time (at most {worst} earlier copy alive)")
+
+
+def test_the_partition_merge_check_does_not_walk_each_closure_in_python():
+    """Issue #443: XNNPACK's group partitioner asked, for every external user of
+    two candidate partitions, `any(n in combined for n in downstreams_of(user))`,
+    a Python walk over each transitive closure: 57 of 354 profiled seconds of
+    SmolLM2-135M's lowering (host, 2026-12-09). The check is `isdisjoint`, which
+    reads two exact sets in C with their stored hashes. Sentinels in each
+    closure count Python-level hashing, which only the walk does; the merge
+    answers themselves must not change."""
+    if not _need_vendored_tree():
+        return
+    import torch
+    import torch.fx as fx
+
+    from torchnative._vendor.executorch.exir.backend.canonical_partitioners import (
+        group_partitioner as gp,
+    )
+
+    assert hasattr(torch._C, "_aten_implemented"), "the shim, not upstream"
+    hashed = [0]
+
+    class _Counted:
+        def __hash__(self):
+            hashed[0] += 1
+            return id(self)
+
+    g = fx.Graph()
+    x = g.placeholder("x")
+    a = g.call_function(torch.neg, (x,))
+    b = g.call_function(torch.relu, (a,))
+    c = g.call_function(torch.abs, (b,))
+    out = g.output(c)
+    pad = [_Counted() for _ in range(8)]
+    downstream = {n: set(ds) | set(pad) for n, ds in
+                  {x: {a, b, c, out}, a: {b, c, out}, b: {c, out}, c: {out}, out: set()}.items()}
+
+    class _Viewer:
+        def downstreams_of(self, node):
+            return downstream[node]
+
+    class _Partition:
+        def __init__(self, *nodes):
+            self.nodes = dict.fromkeys(nodes)
+
+    part = object.__new__(gp.GroupBasedPartitioner)
+    part.dependency_viewer = _Viewer()
+    by_id = {0: _Partition(a), 1: _Partition(c), 2: _Partition(b)}
+    # a and c around b: merging them would make b both after and before the merge.
+    assert part._can_merge_partitions(0, 1, by_id) is False
+    assert part._can_merge_partitions(0, 2, by_id) is True
+    hashed[0] = 0
+    part._can_merge_partitions(0, 1, by_id)
+    part._can_merge_partitions(0, 2, by_id)
+    assert hashed[0] == 0, f"each closure was walked in Python ({hashed[0]} element hashes)"
+    print("ok   etnpu: partition merge check reads each closure as a set (cycle still refused)")
 
 if __name__ == "__main__":
     failures = 0
