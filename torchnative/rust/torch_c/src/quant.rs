@@ -110,6 +110,14 @@ fn _quantized_formats() -> Vec<&'static str> {
     ALL_FORMATS.into_iter().map(format_name).collect()
 }
 
+/// `_C._quantized_rows_kernel()` -- what multiplies several activation rows by
+/// a `q4_0` or `q8_0` weight on this CPU: `smmla`, `sdot`, or `ggml` for
+/// candle's own one-row kernels (issue #541).
+#[pyfunction]
+fn _quantized_rows_kernel() -> &'static str {
+    candle_core::quantized::rows_kernel()
+}
+
 /// `_C._quantize(t, format)` -- a dense tensor to a block-quantised one.
 ///
 /// The result's dtype tag is `float32` and not a `q*` tag; the argument for
@@ -322,63 +330,38 @@ fn prefill_rows() -> usize {
 }
 
 /// `q.dequantize(cpu)` split by rows across the barrier pool: the same
-/// `to_float` per block, so the same floats. Q8_0 and Q4_0 here; any other
-/// format takes candle's own single-threaded `dequantize`.
+/// `to_float` per block, so the same floats.
 fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Result<candle_core::Tensor> {
-    use candle_core::quantized::k_quants::{BlockQ4_0, BlockQ8_0, GgmlType};
-    fn run<T: GgmlType + Sync>(bytes: &[u8], rows: usize, cols: usize) -> Option<Vec<f32>> {
-        let size = std::mem::size_of::<T>();
-        let per_row = cols / T::BLCK_SIZE;
-        if cols % T::BLCK_SIZE != 0
-            || bytes.len() != rows * per_row * size
-            || (bytes.as_ptr() as usize) % std::mem::align_of::<T>() != 0
-        {
-            return None;
-        }
-        // SAFETY: length and alignment checked above; the blocks are plain
-        // `repr(C)` data that `QTensor::data` handed out as bytes.
-        let blocks: &[T] = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, rows * per_row) };
-        let mut out = vec![0f32; rows * cols];
-        let pool = candle_core::utils::barrier_pool();
-        let parts = pool.n_workers() + 1;
-        let per = rows.div_ceil(parts);
-        let out_ptr = out.as_mut_ptr() as usize;
-        pool.execute(|tid| {
-            let start = (tid * per).min(rows);
-            let end = rows.min(start + per);
-            if start < end {
-                // SAFETY: each worker writes its own rows of `out`, which outlives `execute`.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start * cols), (end - start) * cols)
-                };
-                T::to_float(&blocks[start * per_row..end * per_row], dst);
+    let mut out = vec![0f32; rows * cols];
+    let pool = candle_core::utils::barrier_pool();
+    // Whole groups of four rows: interleaved weights are read four at a time.
+    let per = rows.div_ceil(pool.n_workers() + 1).next_multiple_of(4);
+    let out_ptr = out.as_mut_ptr() as usize;
+    let failed = std::sync::Mutex::new(None);
+    pool.execute(|tid| {
+        let start = (tid * per).min(rows);
+        let end = rows.min(start + per);
+        if start < end {
+            // SAFETY: each worker writes its own rows of `out`, which outlives `execute`.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start * cols), (end - start) * cols)
+            };
+            if let Err(e) = q.dequantize_rows(start, dst) {
+                *failed.lock().unwrap() = Some(e);
             }
-        });
-        Some(out)
-    }
-    let bytes = q.data()?;
-    let out = match q.dtype() {
-        GgmlDType::Q8_0 => run::<BlockQ8_0>(&bytes, rows, cols),
-        GgmlDType::Q4_0 => run::<BlockQ4_0>(&bytes, rows, cols),
-        _ => None,
-    };
-    match out {
-        Some(out) => candle_core::Tensor::from_vec(out, (rows, cols), &Device::Cpu),
-        None => q.dequantize(&Device::Cpu),
+        }
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => candle_core::Tensor::from_vec(out, (rows, cols), &Device::Cpu),
     }
 }
 
-/// Which prefill route: `int` (the `qgemm` integer tiles, where the CPU has
-/// them) or `dense` (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL`
-/// picks one; the default is `dense` on Apple and `int` elsewhere.
-///
-/// Why the split (measured on an M1, which has dotprod and not i8mm): the
-/// float GEMM there is Accelerate's, on the AMX unit, and the `sdot` tiles do
-/// not beat it. SmolLM2-135M TTFT, q8_0, 128 / 512 tokens: int 92.4 / 437.3 ms,
-/// dense 96.3 / 368.9 ms, float32 85.7 / 354.4 ms. Where there is no AMX (the
-/// Android phones this project targets, Linux AArch64) the float GEMM is
-/// candle's own NEON one and the integer route is the one expected to win;
-/// that is unmeasured until a device run.
+/// Which prefill route an interleaved Q4_0/Q8_0 weight takes: `int` (QMatMul's
+/// four-row `sdot`/`smmla` tiles, the decode path's own bits) or `dense`
+/// (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL` picks one; the
+/// default is `dense` on Apple, whose float GEMM runs on the AMX unit, and
+/// `int` elsewhere, where the float GEMM is candle's own NEON one.
 fn prefill_kernel_is_int() -> bool {
     static INT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INT.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
@@ -394,6 +377,7 @@ fn prefill_dense(rows: usize, q: &QTensor) -> bool {
         && rows >= threshold
         && q.device().is_cpu()
         && !matches!(q.dtype(), GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+        && !(q.is_interleaved() && prefill_kernel_is_int())
 }
 
 /// The node name a capture records `_C._quantized_linear` under.
@@ -465,24 +449,11 @@ fn quantized_linear(
     // F32/F16/BF16, where it dequantises -- but those are the control path,
     // not the shipping one.
     let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
-    let int_kernel = prefill_dense(rows, q) && prefill_kernel_is_int();
-    let integer = if int_kernel {
-        let x2 = x.reshape((rows, in_features)).map_err(|e| candle_err(OP, e))?;
-        crate::qgemm::try_qgemm(q, &x2, rows, in_features, out_features)
-    } else {
-        None
-    };
-    let mut out = if let Some(product) = integer {
-        // Issue #541 (a): the integer tile kernel, `qgemm`.
-        let mut dims = x.dims().to_vec();
-        *dims.last_mut().unwrap() = out_features;
-        product.and_then(|o| o.reshape(dims)).map_err(|e| candle_err(OP, e))?
-    } else if prefill_dense(rows, q) {
+    let mut out = if prefill_dense(rows, q) {
         // Issue #541: a prefill multiplies many activation rows by the same
-        // weight. QMatMul quantises every row and runs an integer dot per
-        // (row, column); the dense GEMM (Accelerate's on Apple) is 3-4x faster
-        // at 128 rows, and dequantising the weight costs about one such GEMM,
-        // so from `prefill_rows()` rows the weight is dequantised once and the
+        // weight, and there a fast dense GEMM (Accelerate's on Apple) beats
+        // the integer kernels even with the weight dequantised first, so from
+        // `prefill_rows()` rows the weight is dequantised once and the
         // activation is not quantised at all. The result is not the decode
         // path's bits (no activation rounding), which is the trade the issue
         // asked for; tokens are checked by the bench.
@@ -558,6 +529,7 @@ fn quantized_to(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_to, m)?)?;
     m.add_function(wrap_pyfunction!(_quantized_formats, m)?)?;
+    m.add_function(wrap_pyfunction!(_quantized_rows_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(quantize, m)?)?;
     m.add_function(wrap_pyfunction!(dequantize, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_format, m)?)?;
