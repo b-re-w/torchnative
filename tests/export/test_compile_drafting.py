@@ -5,7 +5,8 @@ Claims, all against `generate` of the plain model without a drafter:
 
 * the tokens are the same, whatever number is drafted, with a drafter that is always
   right, one that is mostly wrong, and with prompt lookup;
-* from `in_background(model, assistant_model=...)` every check runs from the graphs;
+* from `in_background(model, assistant_model=...)` every check runs from the graphs, and
+  replays them, in caches of any size;
 * a cache that already holds a part of the prompt is read on from there, where
   transformers alone reads that part twice and gives other tokens;
 * `crop` takes tokens back, and the caller's cache is a `StaticCache` again afterwards;
@@ -26,7 +27,7 @@ sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "te
 import torch
 
 import _skip
-from torchnative.compile import attach_to_module, in_background, static_cache
+from torchnative.compile import attach_to_module, in_background, replay_stats, static_cache
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import DynamicCache, StaticCache
 
@@ -99,6 +100,17 @@ def _check_from_the_graphs(model, drafter, drafted):
             got = _ask(fast, ids, assistant_model=_drafting(drafter, n), past_key_values=cache)
             assert torch.equal(got, want), f"{n} drafted: other tokens"
             calls += 1
+    # Every combination of drafted tokens and room replays: a record for each would fill the
+    # few there are, and from then on every check would run operator by operator.
+    # A prompt read together with its first drafted tokens has three sizes, one too many for
+    # that: one call of each `generate`, with drafters that draft before the prompt is read.
+    replay_stats(reset=True)
+    asked = [(room, n) for room in (512, 640, 768, 1024, 1536, 2048) for n in drafted]
+    for room, n in asked:
+        _ask(fast, ids, assistant_model=_drafting(drafter, n), past_key_values=static_cache(model.config, room))
+    calls += len(asked)
+    stats = replay_stats()
+    assert stats["eager"] + stats["integer_records"] <= len(asked) < stats["replayed"] / 4, stats
     # The prompt, one call of each `generate`, may miss the graphs; the checks do not.
     assert engine.stats["translate"] == made and engine.stats.get("missed", 0) <= calls, engine.stats
     got = _ask(fast, ids, past_key_values=static_cache(model.config, 512))
