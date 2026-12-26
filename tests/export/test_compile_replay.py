@@ -236,6 +236,27 @@ def test_a_recorded_rmsnorm_replays_as_one_kernel_bit_equal_to_the_six_operators
           "for both operand orders, rows of 1 to 2049 and 2 to 33 of them")
 
 
+def test_gelu_and_tanh_split_over_the_pool_keep_their_bits():
+    """Issue #613. Off Apple `tanh` is a call of the C library for each element."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    gelu = lambda x: torch.nn.functional.gelu(x, approximate="tanh")
+    for f in (gelu, torch.tanh):
+        for n in (65536, 70001, 262144):
+            x = torch.randn(n) * 3
+            before = torch._C._row_threads_counters()
+            whole = f(x)
+            after = torch._C._row_threads_counters()
+            if before["enabled"] and before["threads"] > 1:
+                assert after["split_calls"] == before["split_calls"] + 1, (n, before, after)
+            # Parts of 4,096 are below the size that is split.
+            assert torch.equal(whole, torch.cat([f(part) for part in x.split(4096)])), n
+            assert torch.equal(f(x.reshape(1, -1, 1)).flatten(), whole)
+
+
 def test_an_rmsnorm_the_fuser_does_not_take_is_named_and_still_replays_unfused():
     """Issue #536: the unfused replay is the fallback and every refusal is named."""
     got = _imports()

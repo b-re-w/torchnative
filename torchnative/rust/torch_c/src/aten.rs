@@ -11631,6 +11631,47 @@ pub(crate) fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Op
     Tensor::from_vec(out, gt.shape(), gt.device()).map(Some)
 }
 
+/// The same for `tanh` and what is made of it: on Apple a vector library's, 1 ns
+/// an element, elsewhere a call of the C library for each, 18 ns on a phone.
+const TANH_MIN: usize = if cfg!(target_vendor = "apple") { 64 * 1024 } else { SILU_MIN };
+
+/// A function of each element, `f`, over a contiguous `f32` host tensor of
+/// `TANH_MIN` floats or more, in parts over the pool; `None` otherwise. `f` gets
+/// the parts as tensors, cut as in `silu_mul_split`.
+fn in_parts(
+    x: &Tensor,
+    f: impl Fn(&Tensor) -> candle_core::Result<Tensor> + Sync,
+) -> candle_core::Result<Option<Tensor>> {
+    use candle_core::{CpuStorage, DType, Storage};
+    const UNIT: usize = 512;
+    let len = x.elem_count();
+    let min = TANH_MIN;
+    if len < min || !x.device().is_cpu() || x.dtype() != DType::F32 || !x.is_contiguous() {
+        return Ok(None);
+    }
+    let flat = x.flatten_all()?;
+    let failed = std::sync::Mutex::new(None);
+    let mut out = vec![0f32; len];
+    crate::host_rows::split_out(&mut out, UNIT, min, |first, part| {
+        let run = |part: &mut [f32]| -> candle_core::Result<()> {
+            let made = f(&flat.narrow(0, first * UNIT, part.len())?)?;
+            let (guard, layout) = made.storage_and_layout();
+            match (&*guard, layout.contiguous_offsets()) {
+                (Storage::Cpu(CpuStorage::F32(a)), Some((from, to))) => part.copy_from_slice(&a[from..to]),
+                _ => candle_core::bail!("a function of a host tensor is not on the host"),
+            }
+            Ok(())
+        };
+        if let Err(e) = run(part) {
+            *failed.lock().unwrap() = Some(e);
+        }
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Tensor::from_vec(out, x.shape(), x.device()).map(Some),
+    }
+}
+
 /// `silu(gate) * up` for two `f32` host tensors of one shape: in parts where
 /// `silu_mul_split` takes them, else the two steps whole. The same bits either
 /// way.
@@ -15626,7 +15667,10 @@ fn unary_float(
             Unary::Cos => t.cos(),
             Unary::Sin => t.sin(),
             Unary::Reciprocal => t.recip(),
-            Unary::Tanh => t.tanh(),
+            Unary::Tanh => match in_parts(&t, |part| part.tanh())? {
+                Some(out) => Ok(out),
+                None => t.tanh(),
+            },
             Unary::Exp => t.exp(),
             Unary::Log => t.log(),
             Unary::Sqrt => t.sqrt(),
@@ -16808,21 +16852,15 @@ fn gelu_default(
         // `float32` tensor -- which is what upstream's `opmath_t` constant is.
         const BETA: f64 = std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::SQRT_2 * 0.5;
         const KAPPA: f64 = 0.044715;
-        let cube = x
-            .mul(&x)
-            .and_then(|sq| sq.mul(&x))
-            .map_err(|e| candle_err(OP, e))?;
-        let inner = cube
-            .affine(KAPPA, 0.0)
-            .and_then(|scaled| x.add(&scaled))
-            .and_then(|sum| sum.affine(BETA, 0.0))
-            .map_err(|e| candle_err(OP, e))?;
-        let half = x.affine(0.5, 0.0).map_err(|e| candle_err(OP, e))?;
-        inner
-            .tanh()
-            .and_then(|t| t.affine(1.0, 1.0))
-            .and_then(|t| half.mul(&t))
-            .map_err(|e| candle_err(OP, e))?
+        let gelu = |x: &Tensor| {
+            let cube = x.mul(x)?.mul(x)?;
+            let inner = x.add(&cube.affine(KAPPA, 0.0)?)?.affine(BETA, 0.0)?;
+            x.affine(0.5, 0.0)?.mul(&inner.tanh()?.affine(1.0, 1.0)?)
+        };
+        match in_parts(&x, gelu).map_err(|e| candle_err(OP, e))? {
+            Some(out) => out,
+            None => gelu(&x).map_err(|e| candle_err(OP, e))?,
+        }
     } else {
         // `(erf(v/√2) + 1) · 0.5 · v` -- candle's `gelu_erf`, `libm::erf(f)`.
         x.gelu_erf().map_err(|e| candle_err(OP, e))?
