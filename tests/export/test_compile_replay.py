@@ -236,6 +236,60 @@ def test_a_recorded_rmsnorm_replays_as_one_kernel_bit_equal_to_the_six_operators
           "for both operand orders, rows of 1 to 2049 and 2 to 33 of them")
 
 
+def test_gemmas_rmsnorm_replays_as_one_kernel_with_the_bits_of_its_pow():
+    """Issue #613. Gemma takes the inverse root as `pow(m, -0.5)`, whose last bit is not `rsqrt`'s."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(0)
+
+    def norm(x, w, power=-0.5):
+        return x * torch.pow(x.pow(2).mean(-1, keepdim=True) + 1e-6, power) * w
+
+    with torch.no_grad():
+        for n, rows, mag in ((2560, 1, 7.0), (256, 40, 1e-3), (7, 300, 1e3), (2560, 128, 1.0)):
+            x, w = torch.randn(1, rows, n), torch.randn(n)
+            torch._C._capture_begin([x, w])
+            out = norm(x, w)
+            trace = torch._C._capture_end([out])
+            assert trace.fusion()["fused_rms_norm"] == 1, trace.fusion()
+            x2, w2 = torch.randn(1, rows, n) * mag, torch.randn(n)
+            torch._C._capture_replay_counters(True)
+            (have,) = trace.replay([x2, w2])
+            counters = torch._C._capture_replay_counters(True)
+            assert counters["fused_rms_norm"] == 1 and counters["dispatched"] == 0, counters
+            assert torch.equal(have, norm(x2, w2)), (n, rows)
+        x, w = torch.randn(2, 64), torch.randn(64)
+        torch._C._capture_begin([x, w])
+        out = norm(x, w, -0.25)
+        trace = torch._C._capture_end([out])
+        assert trace.fusion()["fused_rms_norm"] == 0, trace.fusion()
+        assert torch.equal(trace.replay([x, w])[0], out)
+
+
+def test_gelu_and_tanh_split_over_the_pool_keep_their_bits():
+    """Issue #613. Off Apple `tanh` is a call of the C library for each element."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    gelu = lambda x: torch.nn.functional.gelu(x, approximate="tanh")
+    for f in (gelu, torch.tanh):
+        for n in (65536, 70001, 262144):
+            x = torch.randn(n) * 3
+            before = torch._C._row_threads_counters()
+            whole = f(x)
+            after = torch._C._row_threads_counters()
+            if before["enabled"] and before["threads"] > 1:
+                assert after["split_calls"] == before["split_calls"] + 1, (n, before, after)
+            # Parts of 4,096 are below the size that is split.
+            assert torch.equal(whole, torch.cat([f(part) for part in x.split(4096)])), n
+            assert torch.equal(f(x.reshape(1, -1, 1)).flatten(), whole)
+
+
 def test_an_rmsnorm_the_fuser_does_not_take_is_named_and_still_replays_unfused():
     """Issue #536: the unfused replay is the fallback and every refusal is named."""
     got = _imports()
