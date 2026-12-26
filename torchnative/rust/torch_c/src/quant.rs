@@ -660,15 +660,26 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
     crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
 }
 
+/// `_C._quantized_packed(t)` -- the bytes of a weight in the order this CPU's
+/// kernels read, or None for a weight they read as GGML has it. Written to a
+/// file, `_quantized_mapped(..., packed=True)` multiplies from there.
+#[pyfunction]
+#[pyo3(name = "_quantized_packed")]
+fn quantized_packed<'py>(py: Python<'py>, tensor: PyTensorBase) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    let q = tensor.qtensor("torch._C._quantized_packed")?;
+    Ok(q.packed().map(|packed| PyBytes::new(py, packed)))
+}
+
 /// `_C._quantized_mapped(path, offset, shape, format, by_row)`: `_quantized_from_blob`
 /// of a part of a file, which stays there: a private, read-only mapping whose
 /// pages the system reads at the first use and may drop at any time. Gemma 4 E4B
 /// is 4.8 GB of blocks, more than a phone has to spare, and a token reads 9 kB
 /// of the 2.2 GB of its per-layer embeddings. `by_row` is for such a table; a
-/// layer's weight is read from end to end.
+/// layer's weight is read from end to end. `packed` is for the bytes of
+/// `_quantized_packed`, written by a CPU of this kind.
 #[pyfunction]
-#[pyo3(name = "_quantized_mapped", signature = (path, offset, shape, format, by_row=true))]
-fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape: (usize, usize), format: &str, by_row: bool) -> PyResult<Py<PyAny>> {
+#[pyo3(name = "_quantized_mapped", signature = (path, offset, shape, format, by_row=true, packed=false))]
+fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape: (usize, usize), format: &str, by_row: bool, packed: bool) -> PyResult<Py<PyAny>> {
     const OP: &str = "torch._C._quantized_mapped";
     let dtype = format_from_name(OP, format)?;
     let (rows, cols) = shape;
@@ -696,7 +707,12 @@ fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape
     }
     #[cfg(not(unix))]
     let _ = by_row;
-    let storage = QStorage::Cpu(candle_core::quantized::shared(dtype, map).map_err(|e| candle_err(OP, e))?);
+    let storage = if packed {
+        candle_core::quantized::shared_packed(dtype, rows, map)
+    } else {
+        candle_core::quantized::shared(dtype, map)
+    };
+    let storage = QStorage::Cpu(storage.map_err(|e| candle_err(OP, e))?);
     let q = QTensor::new(storage, shape).map_err(|e| candle_err(OP, e))?;
     let wrapped = PyTensorBase::quantized(Arc::new(q), TorchDType::Float32);
     crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
@@ -814,6 +830,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_embedding_py, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_linear_srq_py, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_mapped, m)?)?;
+    m.add_function(wrap_pyfunction!(quantized_packed, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::available::memory_available, m)?)?;
     Ok(())
 }
 

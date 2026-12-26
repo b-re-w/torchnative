@@ -2271,10 +2271,10 @@ index 0b53552..e1b1134 100644
              }
 diff --git a/src/quantized/interleaved.rs b/src/quantized/interleaved.rs
 new file mode 100644
-index 0000000..93e08fb
+index 0000000..604b837
 --- /dev/null
 +++ b/src/quantized/interleaved.rs
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,318 @@
 +//! Q4_0 and Q8_0 CPU weights held four columns interleaved (torchnative, issue #505).
 +//!
 +//! The kernels in `neon.rs` read `k_quants::pack_to_q4_0x4`'s layout. Keeping
@@ -2370,8 +2370,8 @@ index 0000000..93e08fb
 +    }
 +}
 +
-+struct Interleaved<T> {
-+    packed: Vec<u8>,
++struct Interleaved<T, P = Vec<u8>> {
++    packed: P,
 +    /// The blocks of the `n % 4` rows after the last group, as GGML has them.
 +    tail: Vec<T>,
 +    rows: usize,
@@ -2418,6 +2418,36 @@ index 0000000..93e08fb
 +    }
 +}
 +
++/// `rows` rows of `dtype` that already lie in the packed order, left where they
++/// are, such as in a mapped file that holds what `QTensor::packed` gave (issue
++/// #608). The order is this CPU's: a file of it is of no use to another kind.
++pub(super) fn in_place<P: AsRef<[u8]> + Send + Sync + 'static>(
++    dtype: GgmlDType,
++    rows: usize,
++    packed: P,
++) -> Result<Box<dyn QuantizedType>> {
++    let len = packed.as_ref().len();
++    let row_blocks = len / rows.max(1) / dtype.type_size();
++    if rows == 0 || rows % 4 != 0 || len != rows * row_blocks * dtype.type_size() || !supported() {
++        crate::bail!("{len} bytes are not {rows} packed rows of {dtype:?} for this CPU")
++    }
++    Ok(match dtype {
++        GgmlDType::Q4_0 => Box::new(Interleaved::<BlockQ4_0, P> {
++            packed,
++            tail: vec![],
++            rows,
++            row_blocks,
++        }),
++        GgmlDType::Q8_0 => Box::new(Interleaved::<BlockQ8_0, P> {
++            packed,
++            tail: vec![],
++            rows,
++            row_blocks,
++        }),
++        _ => crate::bail!("{dtype:?} is not packed"),
++    })
++}
++
 +impl<T: Interleave> Interleaved<T> {
 +    fn boxed(storage: &dyn QuantizedType, rows: usize) -> QStorage {
 +        let data = storage.data();
@@ -2431,10 +2461,13 @@ index 0000000..93e08fb
 +        }))
 +    }
 +
++}
++
++impl<T: Interleave, P: AsRef<[u8]>> Interleaved<T, P> {
 +    /// The four rows of group `g`, packed.
 +    fn group(&self, g: usize) -> &[u8] {
 +        let bytes = self.row_blocks * T::GROUP_BYTES;
-+        &self.packed[g * bytes..][..bytes]
++        &self.packed.as_ref()[g * bytes..][..bytes]
 +    }
 +
 +    /// The blocks of one row of the weight.
@@ -2449,7 +2482,7 @@ index 0000000..93e08fb
 +    }
 +}
 +
-+impl<T: Interleave> QuantizedType for Interleaved<T> {
++impl<T: Interleave, P: AsRef<[u8]> + Send + Sync> QuantizedType for Interleaved<T, P> {
 +    fn dtype(&self) -> GgmlDType {
 +        T::DTYPE
 +    }
@@ -2459,15 +2492,15 @@ index 0000000..93e08fb
 +    }
 +
 +    fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
-+        T::matmul(mkn, lhs, &self.packed, &self.tail, dst)
++        T::matmul(mkn, lhs, self.packed.as_ref(), &self.tail, dst)
 +    }
 +
 +    fn matmul_t_i8(&self, mkn: (usize, usize, usize), lhs: &[i8], dst: &mut [f32]) -> Result<()> {
-+        T::matmul(mkn, lhs, &self.packed, &self.tail, dst)
++        T::matmul(mkn, lhs, self.packed.as_ref(), &self.tail, dst)
 +    }
 +
 +    fn groups_x4(&self) -> Option<(&[u8], bool)> {
-+        self.tail.is_empty().then_some((&self.packed, false))
++        self.tail.is_empty().then_some((self.packed.as_ref(), false))
 +    }
 +
 +    fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
@@ -2526,7 +2559,7 @@ index 0000000..93e08fb
 +    }
 +
 +    fn storage_size_in_bytes(&self) -> usize {
-+        self.packed.len() + std::mem::size_of_val(self.tail.as_slice())
++        self.packed.as_ref().len() + std::mem::size_of_val(self.tail.as_slice())
 +    }
 +
 +    fn data(&self) -> Cow<'_, [u8]> {
@@ -2561,7 +2594,7 @@ index 0000000..93e08fb
 +    }
 +}
 diff --git a/src/quantized/k_quants.rs b/src/quantized/k_quants.rs
-index b5dd582..0e88dd5 100644
+index b5dd582..a60cf84 100644
 --- a/src/quantized/k_quants.rs
 +++ b/src/quantized/k_quants.rs
 @@ -1,6 +1,6 @@
@@ -3144,7 +3177,7 @@ index b5dd582..0e88dd5 100644
 +    matmul_quads(mkn, lhs, rhs_tail, dst, quantize_rows(), |g, rows, out| {
 +        let group = &packed[g * group_bytes..(g + 1) * group_bytes];
 +        // SAFETY: only `interleaved.rs` packs weights, after finding dotprod.
-+        unsafe { crate::quantized::neon::dot_rows_x4::<true, false>(group, rows, out) }
++        unsafe { crate::quantized::neon::dot_rows_x4::<true>(group, rows, out) }
 +    })
 +}
 +
@@ -3190,7 +3223,7 @@ index b5dd582..0e88dd5 100644
 +    matmul_quads(mkn, lhs, rhs_tail, dst, quantize_rows(), |g, rows, out| {
 +        let group = &packed[g * group_bytes..(g + 1) * group_bytes];
 +        // SAFETY: only `interleaved.rs` packs weights, after finding dotprod.
-+        unsafe { crate::quantized::neon::dot_rows_x4::<false, false>(group, rows, out) }
++        unsafe { crate::quantized::neon::dot_rows_x4::<false>(group, rows, out) }
 +    })
 +}
 +
@@ -3217,7 +3250,7 @@ index b5dd582..0e88dd5 100644
 +                group.as_ptr() as *const u8,
 +                std::mem::size_of_val(group),
 +            );
-+            crate::quantized::neon::dot_rows_x4::<NIBBLES, true>(bytes, rows, out)
++            crate::quantized::neon::dot_rows_raw::<NIBBLES>(bytes, rows, out)
 +        }
 +    })
 +}
@@ -3261,10 +3294,10 @@ index b5dd582..0e88dd5 100644
 +            // SAFETY: only `interleaved.rs` packs weights, after finding dotprod.
 +            unsafe {
 +                match (nibbles, raw) {
-+                    (true, false) => neon::dot_rows_x4::<true, false>(group, rows, out),
-+                    (true, true) => neon::dot_rows_x4::<true, true>(group, rows, out),
-+                    (false, false) => neon::dot_rows_x4::<false, false>(group, rows, out),
-+                    (false, true) => neon::dot_rows_x4::<false, true>(group, rows, out),
++                    (true, false) => neon::dot_rows_x4::<true>(group, rows, out),
++                    (true, true) => neon::dot_rows_raw::<true>(group, rows, out),
++                    (false, false) => neon::dot_rows_x4::<false>(group, rows, out),
++                    (false, true) => neon::dot_rows_raw::<false>(group, rows, out),
 +                }
 +            }
 +        },
@@ -3275,7 +3308,7 @@ index b5dd582..0e88dd5 100644
  #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
  pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
 diff --git a/src/quantized/mod.rs b/src/quantized/mod.rs
-index dc1cea8..80e9f94 100644
+index dc1cea8..b106312 100644
 --- a/src/quantized/mod.rs
 +++ b/src/quantized/mod.rs
 @@ -11,6 +11,9 @@ mod dummy_metal;
@@ -3288,15 +3321,31 @@ index dc1cea8..80e9f94 100644
  pub mod k_quants;
  #[cfg(feature = "metal")]
  pub mod metal;
-@@ -39,6 +42,7 @@ pub mod utils;
+@@ -39,6 +42,23 @@ pub mod utils;
  use half::{bf16, f16};
  
  pub use k_quants::GgmlType;
 +pub use shared::shared;
++
++/// Weight rows in the packed order of `QTensor::packed`, read where they are
++/// (torchnative, issue #608).
++pub fn shared_packed<P: AsRef<[u8]> + Send + Sync + 'static>(
++    dtype: GgmlDType,
++    rows: usize,
++    packed: P,
++) -> Result<Box<dyn QuantizedType>> {
++    #[cfg(target_arch = "aarch64")]
++    return interleaved::in_place(dtype, rows, packed);
++    #[cfg(not(target_arch = "aarch64"))]
++    {
++        let _ = (rows, packed);
++        crate::bail!("{dtype:?} is not packed on this CPU")
++    }
++}
  
  fn as_t_slice<T>(data: &[u8]) -> &[T] {
      let size = std::mem::size_of::<T>();
-@@ -56,6 +60,23 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
+@@ -56,6 +76,23 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
      unsafe { std::slice::from_raw_parts(ptr as *const T, data.len() / size) }
  }
  
@@ -3320,7 +3369,7 @@ index dc1cea8..80e9f94 100644
  pub struct QTensor {
      storage: QStorage,
      shape: Shape,
-@@ -240,12 +261,7 @@ impl QStorage {
+@@ -240,12 +277,7 @@ impl QStorage {
  
      fn data(&self) -> Result<Cow<'_, [u8]>> {
          match self {
@@ -3334,7 +3383,7 @@ index dc1cea8..80e9f94 100644
              QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
              QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
          }
-@@ -426,10 +442,29 @@ pub trait QuantizedType: Send + Sync {
+@@ -426,10 +458,29 @@ pub trait QuantizedType: Send + Sync {
      fn dtype(&self) -> GgmlDType;
      fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
      fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
@@ -3365,7 +3414,7 @@ index dc1cea8..80e9f94 100644
      fn block_size(&self) -> usize;
      #[allow(clippy::wrong_self_convention)]
      fn from_float(&mut self, xs: &[f32]);
-@@ -445,6 +480,12 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
+@@ -445,6 +496,12 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
      fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
          k_quants::matmul_f16(mkn, lhs, self.as_slice(), dst)
      }
@@ -3378,7 +3427,7 @@ index dc1cea8..80e9f94 100644
  
      fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage> {
          if !hidden.is_multiple_of(T::BLCK_SIZE) {
-@@ -504,8 +545,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
+@@ -504,8 +561,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
          self.len() * std::mem::size_of::<T>()
      }
  
@@ -3398,7 +3447,7 @@ index dc1cea8..80e9f94 100644
      }
  }
  
-@@ -534,7 +584,7 @@ impl QTensor {
+@@ -534,7 +600,7 @@ impl QTensor {
          let shape = shape.into();
          check_shape(&shape, storage.block_size())?;
          Ok(Self {
@@ -3407,7 +3456,7 @@ index dc1cea8..80e9f94 100644
              shape,
              repacked_qs: OnceLock::new(),
          })
-@@ -555,7 +605,7 @@ impl QTensor {
+@@ -555,7 +621,7 @@ impl QTensor {
          let mut storage = src.device().qzeros(elem_count, dtype)?;
          storage.quantize(&src.storage())?;
          Ok(Self {
@@ -3416,7 +3465,7 @@ index dc1cea8..80e9f94 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -591,7 +641,7 @@ impl QTensor {
+@@ -591,7 +657,7 @@ impl QTensor {
          let mut storage = src.device().qzeros(elem_count, dtype)?;
          storage.quantize_imatrix(&src.storage(), imatrix_weights, n_per_row)?;
          Ok(Self {
@@ -3425,7 +3474,7 @@ index dc1cea8..80e9f94 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -635,7 +685,7 @@ impl QTensor {
+@@ -635,7 +701,7 @@ impl QTensor {
          let mut storage = dev.qzeros(elem_count, dtype)?;
          storage.quantize_imatrix_onto(&src.storage(), imatrix_weights, n_per_row)?;
          Ok(Self {
@@ -3434,7 +3483,7 @@ index dc1cea8..80e9f94 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -664,7 +714,7 @@ impl QTensor {
+@@ -664,7 +730,7 @@ impl QTensor {
          let mut storage = dev.qzeros(elem_count, dtype)?;
          storage.quantize_onto(&src.storage())?;
          Ok(Self {
@@ -3443,12 +3492,24 @@ index dc1cea8..80e9f94 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -692,6 +742,29 @@ impl QTensor {
+@@ -692,6 +758,41 @@ impl QTensor {
          crate::tensor::from_storage(storage, self.shape.clone(), none, false).to_device(device)
      }
  
 +    /// Whether this is a CPU weight in the interleaved layout (torchnative,
 +    /// issue #505), whose `data` is rebuilt on every call.
++    /// The bytes of a weight held four rows interleaved, in that order, which
++    /// `shared_packed` takes back. None for any other, or with rows left over.
++    pub fn packed(&self) -> Option<&[u8]> {
++        match &self.storage {
++            QStorage::Cpu(storage) => match storage.groups_x4() {
++                Some((packed, false)) => Some(packed),
++                _ => None,
++            },
++            _ => None,
++        }
++    }
++
 +    pub fn is_interleaved(&self) -> bool {
 +        matches!(&self.storage, QStorage::Cpu(storage) if storage.is_interleaved())
 +    }
@@ -3473,7 +3534,7 @@ index dc1cea8..80e9f94 100644
      pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
          // In the CUDA case, we have a specialized kernel as this can be useful for volta
          // architectures. https://github.com/huggingface/candle/issues/2136
-@@ -896,6 +969,67 @@ impl QMatMul {
+@@ -896,6 +997,67 @@ impl QMatMul {
      }
  }
  
@@ -3541,7 +3602,7 @@ index dc1cea8..80e9f94 100644
  impl crate::CustomOp1 for QTensor {
      fn name(&self) -> &'static str {
          "qmatmul"
-@@ -944,7 +1078,7 @@ impl crate::CustomOp1 for QTensor {
+@@ -944,7 +1106,7 @@ impl crate::CustomOp1 for QTensor {
                      let repacked = self.repacked_qs.get_or_init(|| {
                          let blocks = unsafe {
                              std::slice::from_raw_parts(
@@ -3551,7 +3612,7 @@ index dc1cea8..80e9f94 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..fb80efd 100644
+index 0756103..ec43d47 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
 @@ -1,3 +1,5 @@
@@ -3560,7 +3621,7 @@ index 0756103..fb80efd 100644
  #[cfg(target_feature = "dotprod")]
  use super::k_quants::BlockQ4Kx8;
  use super::k_quants::{
-@@ -196,6 +198,773 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
+@@ -196,6 +198,806 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
      }
  }
  
@@ -3669,98 +3730,6 @@ index 0756103..fb80efd 100644
 +        options(pure, nomem, nostack),
 +    );
 +    out
-+}
-+
-+/// Where the four columns of a block are read: a packed group (`stride` 0), or
-+/// four rows of GGML blocks `stride` bytes apart (torchnative, issue #608), whose
-+/// words are put in the packed order in registers.
-+#[cfg(target_arch = "aarch64")]
-+#[derive(Clone, Copy)]
-+struct Group {
-+    at: *const u8,
-+    stride: usize,
-+}
-+
-+#[cfg(target_arch = "aarch64")]
-+impl Group {
-+    /// `group` is `nb` blocks of four columns.
-+    fn new<const RAW: bool>(group: &[u8], nb: usize) -> Self {
-+        let stride = if RAW { group.len() / 4 } else { 0 };
-+        debug_assert!(nb > 0);
-+        Self { at: group.as_ptr(), stride }
-+    }
-+
-+    /// Block `b`: the words of `load_words` and the four scales.
-+    /// SAFETY: `b` is below `new`'s `nb`, and `RAW` and `NIBBLES` are the group's.
-+    #[inline(always)]
-+    unsafe fn block<const NIBBLES: bool, const RAW: bool, const WIDE: bool>(
-+        self,
-+        b: usize,
-+    ) -> ([int8x16_t; 8], float32x4_t) {
-+        if !RAW {
-+            let x = self.at.add(b * group_bytes::<NIBBLES>());
-+            return (load_words::<NIBBLES>(x), load_f16x4_as_f32(x));
-+        }
-+        let x = self.at.add(b * (group_bytes::<NIBBLES>() / 4));
-+        let row = |c: usize| x.add(c * self.stride);
-+        let four = |at: usize| {
-+            let v: [int8x16_t; 4] = std::array::from_fn(|c| vld1q_s8(row(c).add(2 + at) as *const i8));
-+            let long = |i: usize| vreinterpretq_s64_s8(v[i]);
-+            if WIDE {
-+                return [
-+                    vreinterpretq_s8_s64(vzip1q_s64(long(0), long(1))),
-+                    vreinterpretq_s8_s64(vzip1q_s64(long(2), long(3))),
-+                    vreinterpretq_s8_s64(vzip2q_s64(long(0), long(1))),
-+                    vreinterpretq_s8_s64(vzip2q_s64(long(2), long(3))),
-+                ];
-+            }
-+            let word = |i: usize| vreinterpretq_s32_s8(v[i]);
-+            let pair = |v| vreinterpretq_s64_s32(v);
-+            let (a, b) = (pair(vzip1q_s32(word(0), word(1))), pair(vzip1q_s32(word(2), word(3))));
-+            let (c, d) = (pair(vzip2q_s32(word(0), word(1))), pair(vzip2q_s32(word(2), word(3))));
-+            [
-+                vreinterpretq_s8_s64(vzip1q_s64(a, b)),
-+                vreinterpretq_s8_s64(vzip2q_s64(a, b)),
-+                vreinterpretq_s8_s64(vzip1q_s64(c, d)),
-+                vreinterpretq_s8_s64(vzip2q_s64(c, d)),
-+            ]
-+        };
-+        let words = if NIBBLES {
-+            // As `pack_to_q4_0x4`: the stored `v + 8` becomes two's complement `v`.
-+            split_nibbles(four(0).map(|v| veorq_s8(v, vdupq_n_s8(0x88u8 as i8))))
-+        } else {
-+            let (a, b) = (four(0), four(16));
-+            [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
-+        };
-+        let d: float32x4_t;
-+        core::arch::asm!(
-+            "ldr {d:h}, [{x0}]",
-+            "ld1 {{{d:v}.h}}[1], [{x1}]",
-+            "ld1 {{{d:v}.h}}[2], [{x2}]",
-+            "ld1 {{{d:v}.h}}[3], [{x3}]",
-+            "fcvtl {d:v}.4s, {d:v}.4h",
-+            x0 = in(reg) row(0), x1 = in(reg) row(1), x2 = in(reg) row(2), x3 = in(reg) row(3),
-+            d = out(vreg) d,
-+            options(pure, readonly, nostack),
-+        );
-+        (words, d)
-+    }
-+
-+    /// As `prefetch_weights`, for the one-row kernels. The rows are four streams.
-+    #[inline(always)]
-+    unsafe fn prefetch<const NIBBLES: bool, const RAW: bool>(self, b: usize) {
-+        let bytes = group_bytes::<NIBBLES>();
-+        if !RAW {
-+            return prefetch_weights(self.at.wrapping_add(b * bytes), bytes);
-+        }
-+        for c in 0..4 {
-+            core::arch::asm!(
-+                "prfm pldl1keep, [{x}]",
-+                x = in(reg) self.at.wrapping_add(c * self.stride + b * bytes / 4 + 256),
-+                options(nostack, readonly, preserves_flags),
-+            );
-+        }
-+    }
 +}
 +
 +/// Four Q4_0 columns packed by `k_quants::pack_to_q4_0x4` against one Q8_0
@@ -3874,10 +3843,9 @@ index 0756103..fb80efd 100644
 +/// not depend on how the rows are grouped. With `i8mm` the group is packed 8
 +/// bytes per column and every four rows of `ys` were written by
 +/// `quantize_by8` (issue #572), as were the rows left over, two blocks for one.
-+/// With `RAW` the group is four rows of GGML blocks instead (`Group`).
 +#[cfg(target_arch = "aarch64")]
 +#[target_feature(enable = "dotprod")]
-+pub(crate) fn dot_rows_x4<const NIBBLES: bool, const RAW: bool>(
++pub(crate) fn dot_rows_x4<const NIBBLES: bool>(
 +    packed: &[u8],
 +    ys: &[BlockQ8_0],
 +    out: &mut [[f32; 4]],
@@ -3893,23 +3861,22 @@ index 0756103..fb80efd 100644
 +    let (out8, out) = out.split_at_mut(eights * 8);
 +    for (ys, out) in ys8.chunks_exact(8 * nb).zip(out8.chunks_exact_mut(8)) {
 +        // SAFETY: `ys` is eight rows of `nb` blocks, and the CPU has i8mm.
-+        unsafe { dot_rows_i8mm::<NIBBLES, RAW, 2>(packed, ys, nb, out) };
++        unsafe { dot_rows_i8mm::<NIBBLES, 2>(packed, ys, nb, out) };
 +    }
 +    let mut outs = out.chunks_exact_mut(4);
 +    for (ys, out) in fours.chunks_exact(4 * nb).zip(outs.by_ref()) {
 +        // SAFETY: `ys` is four rows of `nb` blocks; i8mm is asked for first.
 +        unsafe {
 +            if i8mm {
-+                dot_rows_i8mm::<NIBBLES, RAW, 1>(packed, ys, nb, out)
++                dot_rows_i8mm::<NIBBLES, 1>(packed, ys, nb, out)
 +            } else {
-+                dot_4rows_sdot::<NIBBLES, RAW>(packed, ys, nb, out.try_into().unwrap())
++                dot_4rows_sdot::<NIBBLES>(packed, ys, nb, out.try_into().unwrap())
 +            }
 +        }
 +    }
 +    for (ys, out) in ones.chunks_exact(one).zip(outs.into_remainder()) {
 +        *out = match (i8mm, NIBBLES) {
-+            (true, _) => dot_1row_by8::<NIBBLES, RAW>(packed, ys),
-+            (false, _) if RAW => dot_1row_raw::<NIBBLES>(packed, ys),
++            (true, _) => dot_1row_by8::<NIBBLES>(packed, ys),
 +            (false, true) => vec_dot_q4_0x4_q8_0(packed, ys),
 +            (false, false) => vec_dot_q8_0x4_q8_0(packed, ys),
 +        };
@@ -3958,6 +3925,18 @@ index 0756103..fb80efd 100644
 +    } else {
 +        std::array::from_fn(at)
 +    }
++}
++
++/// Block `b` of a packed group: `load_words` and the four scales.
++/// SAFETY: the group has a block `b`.
++#[cfg(target_arch = "aarch64")]
++#[inline(always)]
++unsafe fn load_block<const NIBBLES: bool>(
++    packed: &[u8],
++    b: usize,
++) -> ([int8x16_t; 8], float32x4_t) {
++    let x = packed.as_ptr().add(b * group_bytes::<NIBBLES>());
++    (load_words::<NIBBLES>(x), load_f16x4_as_f32(x))
 +}
 +
 +/// The low nibbles of the four words, then the high ones, each in the high half
@@ -4031,16 +4010,15 @@ index 0756103..fb80efd 100644
 +/// Four rows by four packed columns with `sdot`.
 +#[cfg(target_arch = "aarch64")]
 +#[target_feature(enable = "dotprod")]
-+unsafe fn dot_4rows_sdot<const NIBBLES: bool, const RAW: bool>(
++unsafe fn dot_4rows_sdot<const NIBBLES: bool>(
 +    packed: &[u8],
 +    ys: &[BlockQ8_0],
 +    nb: usize,
 +    out: &mut [[f32; 4]; 4],
 +) {
 +    let mut sum = [vdupq_n_f32(0.0); 4];
-+    let group = Group::new::<RAW>(packed, nb);
 +    for b in 0..nb {
-+        let (w, xd) = group.block::<NIBBLES, RAW, false>(b);
++        let (w, xd) = load_block::<NIBBLES>(packed, b);
 +        let y: [&BlockQ8_0; 4] = [&ys[b], &ys[nb + b], &ys[2 * nb + b], &ys[3 * nb + b]];
 +        let mut acc = [vdupq_n_s32(0); 4];
 +        sdot_4rows(&mut acc, &w[..4], y.map(|y| vld1q_s8(y.qs.as_ptr())));
@@ -4064,7 +4042,7 @@ index 0756103..fb80efd 100644
 +/// With `G` = 2 everything stays in registers; four would spill.
 +#[cfg(target_arch = "aarch64")]
 +#[target_feature(enable = "i8mm")]
-+unsafe fn dot_rows_i8mm<const NIBBLES: bool, const RAW: bool, const G: usize>(
++unsafe fn dot_rows_i8mm<const NIBBLES: bool, const G: usize>(
 +    packed: &[u8],
 +    ys: &[BlockQ8_0],
 +    nb: usize,
@@ -4072,10 +4050,9 @@ index 0756103..fb80efd 100644
 +) {
 +    let mut sum = [[vdupq_n_f32(0.0); 4]; G];
 +    let ys = ys.as_ptr() as *const u8;
-+    let group = Group::new::<RAW>(packed, nb);
 +    for b in 0..nb {
 +        // w[2c], w[2c + 1]: bytes 8c..8c + 8 of columns 0, 1 and of columns 2, 3.
-+        let (w, xd) = group.block::<NIBBLES, RAW, true>(b);
++        let (w, xd) = load_block::<NIBBLES>(packed, b);
 +        for (g, sum) in sum.iter_mut().enumerate() {
 +            let y = ys.add((g * nb + b) * 4 * std::mem::size_of::<BlockQ8_0>());
 +            // Rows 0, 1 by columns 0, 1 and by columns 2, 3; then rows 2, 3.
@@ -4127,18 +4104,18 @@ index 0756103..fb80efd 100644
 +/// The block sums and the float operations are `vec_dot_q4_0x4_q8_0`'s.
 +#[cfg(target_arch = "aarch64")]
 +#[target_feature(enable = "dotprod")]
-+fn dot_1row_by8<const NIBBLES: bool, const RAW: bool>(
++fn dot_1row_by8<const NIBBLES: bool>(
 +    packed: &[u8],
 +    ys: &[BlockQ8_0],
 +) -> [f32; 4] {
 +    assert_eq!(2 * packed.len(), ys.len() * group_bytes::<NIBBLES>());
++    let bytes = group_bytes::<NIBBLES>();
 +    let mut out = [0f32; 4];
 +    unsafe {
 +        let mut sum = vdupq_n_f32(0.0);
-+        let group = Group::new::<RAW>(packed, ys.len() / 2);
 +        for (b, y) in ys.chunks_exact(2).enumerate() {
-+            group.prefetch::<NIBBLES, RAW>(b);
-+            let (w, xd) = group.block::<NIBBLES, RAW, true>(b);
++            prefetch_weights(packed.as_ptr().wrapping_add(b * bytes), bytes);
++            let (w, xd) = load_block::<NIBBLES>(packed, b);
 +            let (mut c01, mut c23) = (vdupq_n_s32(0), vdupq_n_s32(0));
 +            for c in 0..4 {
 +                let r = vld1q_s8(y[c / 2].qs.as_ptr().add(16 * (c % 2)));
@@ -4158,34 +4135,151 @@ index 0756103..fb80efd 100644
 +    out
 +}
 +
-+/// One activation row against four rows of GGML blocks with `sdot` alone
-+/// (issue #608): the operations of `vec_dot_q4_0x4_q8_0`, whose words these are.
++/// `dot_rows_x4` of four weight rows as GGML has them (torchnative, issue #608).
++/// From four activation rows on, the group is packed once for all of them;
++/// fewer do not repay that and take the blocks as they lie.
 +#[cfg(target_arch = "aarch64")]
 +#[target_feature(enable = "dotprod")]
-+fn dot_1row_raw<const NIBBLES: bool>(rows: &[u8], ys: &[BlockQ8_0]) -> [f32; 4] {
-+    assert_eq!(rows.len(), ys.len() * group_bytes::<NIBBLES>());
++pub(crate) fn dot_rows_raw<const NIBBLES: bool>(
++    group: &[u8],
++    ys: &[BlockQ8_0],
++    out: &mut [[f32; 4]],
++) {
++    thread_local! {
++        static PACKED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++    }
++    if out.len() >= 4 {
++        return PACKED.with_borrow_mut(|packed| {
++            packed.resize(group.len(), 0);
++            pack_group::<NIBBLES>(group, packed);
++            // SAFETY: this function's own feature.
++            unsafe { dot_rows_x4::<NIBBLES>(packed, ys, out) }
++        });
++    }
++    let row = ys.len() / out.len().max(1);
++    for (ys, out) in ys.chunks_exact(row).zip(out) {
++        *out = if has_i8mm() {
++            dot_1row_raw::<NIBBLES, 2>(group, ys)
++        } else {
++            dot_1row_raw::<NIBBLES, 1>(group, ys)
++        };
++    }
++}
++
++/// What `k_quants::pack_to_q4_0x4` or `pack_to_q8_0x4` makes of one group.
++#[cfg(target_arch = "aarch64")]
++fn pack_group<const NIBBLES: bool>(group: &[u8], packed: &mut [u8]) {
++    let bytes = group_bytes::<NIBBLES>();
++    assert!(group.len() == packed.len() && group.len() % bytes == 0);
++    let (stride, wide) = (group.len() / 4, has_i8mm());
++    for (b, to) in packed.chunks_exact_mut(bytes).enumerate() {
++        // SAFETY: row `c` of the group is at `c * stride`, and block `b` of it holds
++        // `bytes / 4` bytes: a scale of 2, then the words read here.
++        unsafe {
++            let row = |c: usize| group.as_ptr().add(c * stride + b * bytes / 4);
++            let to = to.as_mut_ptr();
++            for c in 0..4 {
++                std::ptr::copy_nonoverlapping(row(c), to.add(2 * c), 2);
++            }
++            for part in 0..if NIBBLES { 1 } else { 2 } {
++                let sign = vdupq_n_u8(if NIBBLES { 0x88 } else { 0 });
++                let v: [uint8x16_t; 4] =
++                    std::array::from_fn(|c| veorq_u8(vld1q_u8(row(c).add(2 + 16 * part)), sign));
++                let to = to.add(8 + 64 * part);
++                if wide {
++                    let v = v.map(|v| vreinterpretq_u64_u8(v));
++                    let words = [
++                        vzip1q_u64(v[0], v[1]),
++                        vzip1q_u64(v[2], v[3]),
++                        vzip2q_u64(v[0], v[1]),
++                        vzip2q_u64(v[2], v[3]),
++                    ];
++                    for (i, w) in words.into_iter().enumerate() {
++                        vst1q_u8(to.add(16 * i), vreinterpretq_u8_u64(w));
++                    }
++                } else {
++                    let v = v.map(|v| vreinterpretq_u32_u8(v));
++                    vst4q_u32(to as *mut u32, uint32x4x4_t(v[0], v[1], v[2], v[3]));
++                }
++            }
++        }
++    }
++}
++
++/// One activation row against four rows of GGML blocks (issue #608): each weight
++/// row's own `sdot`, joined at the end of a block. The block sums and the float
++/// operations are `vec_dot_q4_0x4_q8_0`'s. With `COPIES` = 2 the activations are
++/// `quantize_by8`'s, which holds each 8 bytes twice.
++#[cfg(target_arch = "aarch64")]
++#[target_feature(enable = "dotprod")]
++fn dot_1row_raw<const NIBBLES: bool, const COPIES: usize>(
++    group: &[u8],
++    ys: &[BlockQ8_0],
++) -> [f32; 4] {
++    let bytes = group_bytes::<NIBBLES>();
++    assert_eq!(group.len() * COPIES, ys.len() * bytes);
++    let stride = group.len() / 4;
 +    let mut out = [0f32; 4];
++    // SAFETY: as in `pack_group`; prefetches may leave the group.
 +    unsafe {
 +        let mut sum = vdupq_n_f32(0.0);
-+        let group = Group::new::<true>(rows, ys.len());
-+        for (b, y) in ys.iter().enumerate() {
-+            group.prefetch::<NIBBLES, true>(b);
-+            let (w, xd) = group.block::<NIBBLES, true, false>(b);
-+            let mut acc = vdupq_n_s32(0);
-+            for half in 0..2 {
++        for (b, y) in ys.chunks_exact(COPIES).enumerate() {
++            let x = group.as_ptr().add(b * bytes / 4);
++            let (x0, x1, x2, x3) = (x, x.add(stride), x.add(2 * stride), x.add(3 * stride));
++            let (yl, yh) = if COPIES == 2 {
++                let at = |i: usize| {
++                    vreinterpretq_s64_s8(vld1q_s8(y[i / 2].qs.as_ptr().add(16 * (i % 2))))
++                };
++                (
++                    vreinterpretq_s8_s64(vzip1q_s64(at(0), at(1))),
++                    vreinterpretq_s8_s64(vzip1q_s64(at(2), at(3))),
++                )
++            } else {
++                (
++                    vld1q_s8(y[0].qs.as_ptr()),
++                    vld1q_s8(y[0].qs.as_ptr().add(16)),
++                )
++            };
++            let dot = |x: *const u8| {
 +                core::arch::asm!(
-+                    "sdot {acc:v}.4s, {w0:v}.16b, {y:v}.4b[0]",
-+                    "sdot {acc:v}.4s, {w1:v}.16b, {y:v}.4b[1]",
-+                    "sdot {acc:v}.4s, {w2:v}.16b, {y:v}.4b[2]",
-+                    "sdot {acc:v}.4s, {w3:v}.16b, {y:v}.4b[3]",
++                    "prfm pldl1keep, [{x}]",
++                    x = in(reg) x.wrapping_add(256),
++                    options(nostack, readonly, preserves_flags),
++                );
++                let (low, high) = if NIBBLES {
++                    // The stored `v + 8` becomes `16 v`, as `load_words` leaves it.
++                    let v = veorq_s8(vld1q_s8(x.add(2) as *const i8), vdupq_n_s8(0x88u8 as i8));
++                    (vshlq_n_s8::<4>(v), vandq_s8(v, vdupq_n_s8(-16)))
++                } else {
++                    (
++                        vld1q_s8(x.add(2) as *const i8),
++                        vld1q_s8(x.add(18) as *const i8),
++                    )
++                };
++                let mut acc = vdupq_n_s32(0);
++                core::arch::asm!(
++                    "sdot {acc:v}.4s, {low:v}.16b, {yl:v}.16b",
++                    "sdot {acc:v}.4s, {high:v}.16b, {yh:v}.16b",
 +                    acc = inout(vreg) acc,
-+                    w0 = in(vreg) w[4 * half], w1 = in(vreg) w[4 * half + 1],
-+                    w2 = in(vreg) w[4 * half + 2], w3 = in(vreg) w[4 * half + 3],
-+                    y = in(vreg) vld1q_s8(y.qs.as_ptr().add(16 * half)),
++                    low = in(vreg) low, high = in(vreg) high,
++                    yl = in(vreg) yl, yh = in(vreg) yh,
 +                    options(pure, nomem, nostack),
 +                );
-+            }
-+            sum = add_block::<NIBBLES>(sum, acc, xd, y);
++                acc
++            };
++            let block = vpaddq_s32(vpaddq_s32(dot(x0), dot(x1)), vpaddq_s32(dot(x2), dot(x3)));
++            let scale: float32x4_t;
++            core::arch::asm!(
++                "ldr {d:h}, [{x0}]",
++                "ld1 {{{d:v}.h}}[1], [{x1}]",
++                "ld1 {{{d:v}.h}}[2], [{x2}]",
++                "ld1 {{{d:v}.h}}[3], [{x3}]",
++                "fcvtl {d:v}.4s, {d:v}.4h",
++                x0 = in(reg) x0, x1 = in(reg) x1, x2 = in(reg) x2, x3 = in(reg) x3,
++                d = out(vreg) scale,
++                options(pure, readonly, nostack),
++            );
++            sum = add_block::<NIBBLES>(sum, block, scale, &y[0]);
 +        }
 +        vst1q_f32(out.as_mut_ptr(), sum);
 +    }

@@ -610,6 +610,10 @@ def _replay_backend(gm, example_inputs):
             refuse("one tensor is passed as two graph inputs, which a record cannot tell apart")
             _REPLAY_STATS["eager"] += 1
             return gm.forward(*args)
+        for node in gm.graph.nodes if hasattr(gm, "graph") else ():
+            # The compile is over, and what Dynamo knew of each value (a fake tensor,
+            # the stack it came from) was for the compile. It is most of a graph's memory.
+            node.meta.clear()
         C._capture_begin(list(tensors), in_place=True)
         try:
             out = gm.forward(*args)

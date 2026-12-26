@@ -31,6 +31,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
 mod aten;
+mod available;
 mod capture;
 mod guard_plan;
 mod guard_settle;

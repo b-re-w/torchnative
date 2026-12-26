@@ -83,6 +83,34 @@ def test_a_table_left_in_its_file_answers_like_one_in_memory():
         del mapped
 
 
+def test_a_weight_multiplies_from_a_file_of_its_packed_bytes():
+    if torch._C._quantized_rows_kernel() == "ggml":
+        _skip.skip("this CPU has no packed order")
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "packed.bin")
+        for fmt in ("q4_0", "q8_0"):
+            weight = torch._C._quantize(torch.randn(64, 256), fmt)
+            packed = torch._C._quantized_packed(weight)
+            with open(path, "wb") as f:
+                f.write(b"x" * 64 + packed)
+            mapped = torch._C._quantized_mapped(path, 64, (64, 256), fmt, False, True)
+            assert torch._C._quantized_blob(mapped) == torch._C._quantized_blob(weight), fmt
+            for rows in (1, 7):
+                x = torch.randn(rows, 256)
+                assert torch.equal(torch._C._quantized_linear(x, mapped, None), torch._C._quantized_linear(x, weight, None)), (fmt, rows)
+            del mapped
+        assert torch._C._quantized_packed(torch._C._quantize(torch.randn(64, 256), "q6_k")) is None
+
+
+def test_the_memory_available_is_a_part_of_all_there_is():
+    free = torch._C._memory_available()
+    if sys.platform in ("darwin", "linux", "android", "win32"):
+        assert 2**24 < free < 2**44, free
+    if sys.platform == "darwin":
+        assert free < os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"), free
+
+
 def test_a_table_left_in_its_file_takes_no_memory():
     if sys.platform not in ("darwin", "linux", "android"):
         _skip.skip(f"no reading of the process's own memory on {sys.platform}")
