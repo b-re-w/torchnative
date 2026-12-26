@@ -1027,6 +1027,22 @@ def test_from_pretrained_gguf_keeps_blocks_in_quantized_linear_per_layer():
     )
 
 
+def test_a_half_precision_layer_beside_blocks_is_read_from_the_file():
+    """S2.5, issue #613: Gemma 4's `per_layer_model_proj` is F16 in a file of blocks."""
+    _shim()
+    os.makedirs(_TMP, exist_ok=True)
+    path = os.path.join(_TMP, "tiny-qwen3-half.gguf")
+    _ref(["tiny", path, "F16"])
+    ref = {t["name"]: t for t in _ref(["file", path])["tensors"]}["blk.0.ffn_down.weight"]
+    for mode in ("flag", "config"):
+        out = _run_door_script(_KEEP_BLOCKS_SCRIPT, path, {"TN_KEEP_MODE": mode})
+        down = out["q_layers"]["model.layers.0.mlp.down_proj"]
+        assert down["format"] == down["qfmt"] == "f16", (mode, down)
+        assert down["raw_sha256"] == ref["raw_sha256"] and down["f32_sha256"] == ref["f32_sha256"], (mode, down)
+        assert [down["shape"], False] in out["in_file"], (mode, out["in_file"])
+        assert out["logits_finite"], mode
+
+
 def test_what_upstream_leaves_out_of_a_gemma4_file_is_read():
     """Three values of the file that transformers 5.23 drops, each of which made E4B answer nonsense."""
     out = _run_door_script(r"""

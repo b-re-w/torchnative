@@ -291,6 +291,24 @@ def test_a_subclass_keeps_what_it_does_to_the_rows():
     assert net.torchnative_compile["engine"].stats["translate"] == 1
 
 
+def test_a_half_precision_weight_multiplies_like_the_widened_one():
+    """Issue #613. The weight is widened in registers: only the order of the sums differs."""
+    for out, cols in ((1, 5), (6, 32), (39, 31), (1100, 257)):
+        wide = (torch.randn(out, cols) * 0.05).to(torch.float16).to(torch.float32)
+        half = torch._C._quantize(wide, "f16")
+        for shape in ((1, cols), (1, 1, cols), (4, cols), (2, 3, cols), (40, cols)):
+            x = torch.randn(shape)
+            got, want = torch._C._quantized_linear(x, half), torch.nn.functional.linear(x, wide)
+            assert got.shape == want.shape == (*shape[:-1], out)
+            # 1.2e-7 for each of the sums, whose terms add up to no more than this.
+            bound = 1.2e-7 * cols * torch.nn.functional.linear(x.abs(), wide.abs())
+            assert ((got - want).abs() <= bound).all(), (out, cols, shape, (got - want).abs().max())
+    x = torch.zeros(1, 32)
+    x[0, 3] = 1.0001  # float16 would make it 1
+    half = torch._C._quantize(torch.ones(6, 32), "f16")
+    assert torch.equal(torch._C._quantized_linear(x, half), torch.full((1, 6), 1.0001))
+
+
 def test_refusals():
     table = torch.nn.Embedding(8, 32)
     _raises(ValueError, lambda: QuantizedEmbedding.over(table, torch._C._quantize(torch.randn(4, 32), "q8_0")), "shape")

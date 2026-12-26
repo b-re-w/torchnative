@@ -395,10 +395,21 @@ pub(crate) fn quantized_linear_call(py: Python<'_>, args: &Bound<'_, pyo3::types
 pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core::Result<candle_core::Tensor> {
     // Rebuilt per call, and that is cheap on purpose: `from_arc` is an `Arc`
     // clone and a match for every quantised format. It is *not* cheap for
-    // F32/F16/BF16, where it dequantises -- but those are the control path,
-    // not the shipping one.
+    // F32/BF16, where it dequantises -- but those are the control path, not the
+    // shipping one.
     let (out_features, in_features) = q.shape().dims2()?;
     let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
+    if q.dtype() == GgmlDType::F16 && q.device().is_cpu() {
+        let bytes = q.data()?;
+        // SAFETY: any two bytes are an `f16`; what is not aligned is left out.
+        let (head, weight, tail) = unsafe { bytes.align_to::<half::f16>() };
+        if head.is_empty() && tail.is_empty() {
+            let out = crate::half_linear::multiply(weight, out_features, in_features, x)?;
+            let mut dims = x.dims().to_vec();
+            *dims.last_mut().unwrap() = out_features;
+            return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
+        }
+    }
     if prefill_dense(rows, q) {
         // Issue #541: a prefill multiplies many activation rows by the same
         // weight, and there a fast dense GEMM (Accelerate's on Apple) beats

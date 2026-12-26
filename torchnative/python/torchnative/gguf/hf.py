@@ -302,6 +302,9 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
         free = torch._C._memory_available()
         keep_blocks = "file" if free is not None and size > free / 2 else "memory"
 
+    # Next to blocks a file has a few layers in F16. They stay as they are too: half
+    # the bytes of `float32` for each token, read from the file.
+    halves = keep_blocks and any(i.kind == "block" and mapping.get(name) in linear_weights for name, i in f.tensors.items())
     is_llama = processor_cls is LlamaTensorProcessor
     report = GGUFLoadReport(f.path, arch, f.version, dequantised=not keep_blocks)
     state_dict = {}
@@ -322,6 +325,9 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
             q = load_tensor(f, gguf_name, keep_blocks=True, permute_heads=perm_heads, mapped="rows" if hf_name in tables else "whole" if keep_blocks == "file" else None)
             state_dict[hf_name] = _GGUFBlockCarrier(q, info.format)
             report.kept_blocks.append(hf_name)
+        elif halves and info.ggml_type == 1 and len(info.shape) == 2 and perm_heads is None and hf_name in linear_weights - tables:
+            q = torch._C._quantized_mapped(f.path, info.offset, tuple(info.shape), "f16", False)
+            state_dict[hf_name] = _GGUFBlockCarrier(q, "f16")
         else:
             tensor = load_tensor(f, gguf_name, keep_blocks=False, permute_heads=perm_heads)
             # Upstream's numpy path produces float32 for every GGML type

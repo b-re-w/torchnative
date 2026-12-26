@@ -61,6 +61,7 @@ mod fused_metal;
 mod sdpa_metal;
 mod sdpa_decode;
 mod host_alloc;
+mod half_linear;
 mod host_rows;
 mod decoder_layer;
 mod skinny_gemm;
