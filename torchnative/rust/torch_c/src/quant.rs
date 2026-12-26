@@ -321,12 +321,10 @@ fn quantized_linear_py(
 
 /// Rows from which `_quantized_linear` dequantises the weight and runs the
 /// dense GEMM instead of QMatMul (issue #541). `TORCHNATIVE_QPREFILL_ROWS`
-/// overrides it; `0` turns the dense route off.
-fn prefill_rows() -> usize {
-    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| {
-        std::env::var("TORCHNATIVE_QPREFILL_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(32)
-    })
+/// overrides `default`; `0` turns the dense route off.
+fn prefill_rows(default: usize) -> usize {
+    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| std::env::var("TORCHNATIVE_QPREFILL_ROWS").ok().and_then(|v| v.parse().ok())).unwrap_or(default)
 }
 
 /// `q.dequantize(cpu)` split by rows across the barrier pool: the same
@@ -423,25 +421,28 @@ fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Re
 
 /// Which prefill route an interleaved Q4_0/Q8_0 weight takes: `int` (QMatMul's
 /// four-row `sdot`/`smmla` tiles, the decode path's own bits) or `dense`
-/// (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL` picks one; the
-/// default is `dense` on Apple, whose float GEMM runs on the AMX unit, and
-/// `int` elsewhere, where the float GEMM is candle's own NEON one.
-fn prefill_kernel_is_int() -> bool {
-    static INT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *INT.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
-        Ok("dense") => false,
-        Ok("int") => true,
-        _ => !cfg!(target_vendor = "apple"),
+/// (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL` picks one, `dense`
+/// from 32 rows. The default is `int`, but on Apple, whose float GEMM runs on the
+/// AMX unit, `dense` from `INTERLEAVED_ROWS`. `None` where it is `int` for any
+/// number of rows, else the rows from which it is `dense`.
+fn interleaved_dense_rows() -> Option<usize> {
+    /// Issue #610, whole prompts on an M1: the two take the same time at about 80
+    /// tokens with Gemma 4 E4B (q4_0) and 130 to 190 with Qwen3-0.6B (q4_0, q8_0).
+    const INTERLEAVED_ROWS: usize = 96;
+    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
+        Ok("dense") => Some(prefill_rows(32)),
+        Ok("int") => None,
+        _ => cfg!(target_vendor = "apple").then(|| prefill_rows(INTERLEAVED_ROWS)),
     })
 }
 
 fn prefill_dense(rows: usize, q: &QTensor) -> bool {
-    let threshold = prefill_rows();
+    let threshold = if q.is_interleaved() { interleaved_dense_rows().unwrap_or(0) } else { prefill_rows(32) };
     threshold != 0
         && rows >= threshold
         && q.device().is_cpu()
         && !matches!(q.dtype(), GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
-        && !(q.is_interleaved() && prefill_kernel_is_int())
 }
 
 /// The node name a capture records `_C._quantized_linear` under.
@@ -478,7 +479,7 @@ pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core
         // Issue #541: a prefill multiplies many activation rows by the same
         // weight, and there a fast dense GEMM (Accelerate's on Apple) beats
         // the integer kernels even with the weight dequantised first, so from
-        // `prefill_rows()` rows the weight is dequantised once and the
+        // `prefill_dense`'s rows the weight is dequantised once and the
         // activation is not quantised at all. The result is not the decode
         // path's bits (no activation rounding), which is the trade the issue
         // asked for; tokens are checked by the bench.
