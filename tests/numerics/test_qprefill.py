@@ -15,13 +15,17 @@ the weight at a time (issue #610). Claims:
   in another's place; and for real values and the other formats it is the dense
   matmul's within the bound of a float32 sum taken in another order;
 * *below the threshold*: 31 rows still equal 31 one-row QMatMul calls, bit for
-  bit, so the decode path is untouched.
+  bit, so the decode path is untouched;
+* *default*: a weight whose rows are packed in fours takes the integer kernels for any
+  number of rows, and on Apple up to 95 (issue #610).
 
 What this cannot find: speed. TTFT is the bench's claim.
 """
 
 import os
 import struct
+import subprocess
+import sys
 
 os.environ.pop("TORCHNATIVE_QPREFILL_ROWS", None)
 # The claims below are the dense route's; the integer route (the default off
@@ -118,7 +122,34 @@ def test_fewer_rows_still_run_the_quantised_kernel_bit_for_bit():
     print("ok   test_fewer_rows_still_run_the_quantised_kernel_bit_for_bit")
 
 
+def _default_route():
+    # Run in a process of its own, where no route was chosen.
+    for fmt in ("q4_0", "q8_0"):
+        for rows in (32, 95, 96, 130):
+            x, w = _operands(rows)
+            q = _C._quantize(w, fmt)
+            have = _bits(_C._quantized_linear(x, q))
+            ones = b"".join(_bits(_C._quantized_linear(x[i:i + 1], q)) for i in range(rows))
+            dense = _bits(x.matmul(_C._dequantize(q).t()))
+            assert ones != dense
+            is_dense = sys.platform in ("darwin", "ios") and rows >= 96
+            assert have == (dense if is_dense else ones), f"{fmt}: {rows} rows took the other route"
+
+
+def test_the_default_route_is_chosen_by_the_number_of_rows():
+    if _C._quantized_rows_kernel() == "ggml":
+        return _skip.skip("this CPU has no kernels for rows packed in fours")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCHNATIVE_QPREFILL")}
+    done = subprocess.run([sys.executable, __file__, "default"], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    print("ok   test_the_default_route_is_chosen_by_the_number_of_rows")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["default"]:
+        os.environ.pop("TORCHNATIVE_QPREFILL_KERNEL", None)
+        _default_route()
+        raise SystemExit(0)
     failures = 0
     for name, fn in sorted(list(globals().items())):
         if not name.startswith("test_") or not callable(fn):
