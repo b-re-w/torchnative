@@ -29,9 +29,10 @@ logger = logging.getLogger(__name__)
 # and one more record off their diagonals to check them, the replay makes all others (issue #586). So a
 # caller's own sizes are never recorded, which in a room of 40,960 took gigabytes.
 _PROMPTS = ((5, 64), (9, 96), (13, 96), (9, 128), (13, 128), (20, 160))
-# New tokens of a turn with a drafter. Near the end it drafts fewer, so the number of
-# tokens in a check is seen to change. With 2 the last check has one token.
-_DRAFTED = 9
+# New tokens of a turn with a drafter. Near the end it drafts fewer: with 4 the first check
+# has at most three tokens, with 3 two. So for each room the number of tokens in a check is
+# seen to change, whatever is accepted (issue #623). With 2 the last check has one token.
+_DRAFTED = (9, 4, 3)
 
 
 # How long after a call the thread still waits: the next token's call follows at once.
@@ -311,7 +312,7 @@ class BackgroundCompile:
                     # The plain calls leave no room for these graphs. The setting is this thread's own.
                     torch._dynamo.config.recompile_limit += 8
                     for at, (length, room) in enumerate(_PROMPTS):
-                        for steps in (_DRAFTED, 2) if at < 2 else (_DRAFTED,):
+                        for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
                             self._converse(torch, length, room, steps, assistant_model=self.assistant_model)
         except Exception as error:  # the model goes on uncompiled
             self.error = error
