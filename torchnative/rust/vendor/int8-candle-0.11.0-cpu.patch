@@ -3614,7 +3614,7 @@ index dc1cea8..b106312 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..ec43d47 100644
+index 0756103..5455aee 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
 @@ -1,3 +1,5 @@
@@ -4430,6 +4430,117 @@ index 0756103..ec43d47 100644
  #[inline(always)]
  pub(crate) fn vec_dot_4_q8_0_q8_0(
      n: usize,
+@@ -418,6 +1220,14 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+     let mut sum2 = 0f32;
+     let mut sum3 = 0f32;
+ 
++    /// The four sums of `p`, each times its scale, onto `acc` (torchnative,
++    /// issue #613): in vectors, not through a general register for each sum.
++    #[inline(always)]
++    unsafe fn scaled(acc: int32x4_t, p: [int32x4_t; 4], scales: int16x4_t) -> int32x4_t {
++        let sums = vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3]));
++        vmlaq_s32(acc, sums, vmovl_s16(scales))
++    }
++
+     unsafe {
+         let m4b = vdupq_n_u8(0xF);
+         let mone = vdupq_n_u8(3);
+@@ -475,10 +1285,10 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+             let mut sc_3 = x3.scales.as_ptr();
+             let mut q8 = y.qs.as_ptr();
+ 
+-            let mut isum0 = 0i32;
+-            let mut isum1 = 0i32;
+-            let mut isum2 = 0i32;
+-            let mut isum3 = 0i32;
++            let mut isum0 = vdupq_n_s32(0);
++            let mut isum1 = vdupq_n_s32(0);
++            let mut isum2 = vdupq_n_s32(0);
++            let mut isum3 = vdupq_n_s32(0);
+ 
+             for _j in 0..QK_K / 128 {
+                 // Load Q8K bytes once - shared across all four columns.
+@@ -496,6 +1306,9 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+                         let q6b = vld1q_u8_x4($q6);
+                         $q6 = $q6.add(64);
+ 
++                        let scales = vmovl_s8(vld1_s8($sc));
++                        $sc = $sc.add(8);
++
+                         // First half: low nibbles of ql + bits[1:0] and bits[3:2] of qh.
+                         let qh00 = vshlq_n_u8(vandq_u8(mone, qhb.0), 4);
+                         let qh01 = vshlq_n_u8(vandq_u8(mone, qhb.1), 4);
+@@ -507,17 +1320,16 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+                         let q6b2 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q6b.2, m4b), qh10));
+                         let q6b3 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q6b.3, m4b), qh11));
+ 
+-                        let p0 = vdotq_s32(q6b0, q8lo.0);
+-                        let p1 = vdotq_s32(q6b1, q8lo.1);
+-                        $isum +=
+-                            vaddvq_s32(p0) * (*$sc as i32) + vaddvq_s32(p1) * (*$sc.add(1) as i32);
+-                        $sc = $sc.add(2);
+-
+-                        let p2 = vdotq_s32(q6b2, q8lo.2);
+-                        let p3 = vdotq_s32(q6b3, q8lo.3);
+-                        $isum +=
+-                            vaddvq_s32(p2) * (*$sc as i32) + vaddvq_s32(p3) * (*$sc.add(1) as i32);
+-                        $sc = $sc.add(2);
++                        $isum = scaled(
++                            $isum,
++                            [
++                                vdotq_s32(q6b0, q8lo.0),
++                                vdotq_s32(q6b1, q8lo.1),
++                                vdotq_s32(q6b2, q8lo.2),
++                                vdotq_s32(q6b3, q8lo.3),
++                            ],
++                            vget_low_s16(scales),
++                        );
+ 
+                         // Second half: high nibbles of ql + bits[5:4] and bits[7:6] of qh.
+                         let qh20 = vshlq_n_u8(vandq_u8(mone, vshrq_n_u8(qhb.0, 4)), 4);
+@@ -530,17 +1342,16 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+                         let q6b2 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q6b.2, 4), qh30));
+                         let q6b3 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q6b.3, 4), qh31));
+ 
+-                        let p0 = vdotq_s32(q6b0, q8hi.0);
+-                        let p1 = vdotq_s32(q6b1, q8hi.1);
+-                        $isum +=
+-                            vaddvq_s32(p0) * (*$sc as i32) + vaddvq_s32(p1) * (*$sc.add(1) as i32);
+-                        $sc = $sc.add(2);
+-
+-                        let p2 = vdotq_s32(q6b2, q8hi.2);
+-                        let p3 = vdotq_s32(q6b3, q8hi.3);
+-                        $isum +=
+-                            vaddvq_s32(p2) * (*$sc as i32) + vaddvq_s32(p3) * (*$sc.add(1) as i32);
+-                        $sc = $sc.add(2);
++                        $isum = scaled(
++                            $isum,
++                            [
++                                vdotq_s32(q6b0, q8hi.0),
++                                vdotq_s32(q6b1, q8hi.1),
++                                vdotq_s32(q6b2, q8hi.2),
++                                vdotq_s32(q6b3, q8hi.3),
++                            ],
++                            vget_high_s16(scales),
++                        );
+                     };
+                 }
+ 
+@@ -550,10 +1361,10 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+                 process_col!(q6_3, qh_3, sc_3, isum3);
+             }
+ 
+-            sum0 += x0.d.to_f32() * yd * ((isum0 - 32 * isum_mins0) as f32);
+-            sum1 += x1.d.to_f32() * yd * ((isum1 - 32 * isum_mins1) as f32);
+-            sum2 += x2.d.to_f32() * yd * ((isum2 - 32 * isum_mins2) as f32);
+-            sum3 += x3.d.to_f32() * yd * ((isum3 - 32 * isum_mins3) as f32);
++            sum0 += x0.d.to_f32() * yd * ((vaddvq_s32(isum0) - 32 * isum_mins0) as f32);
++            sum1 += x1.d.to_f32() * yd * ((vaddvq_s32(isum1) - 32 * isum_mins1) as f32);
++            sum2 += x2.d.to_f32() * yd * ((vaddvq_s32(isum2) - 32 * isum_mins2) as f32);
++            sum3 += x3.d.to_f32() * yd * ((vaddvq_s32(isum3) - 32 * isum_mins3) as f32);
+         }
+     }
+ 
 diff --git a/src/quantized/shared.rs b/src/quantized/shared.rs
 new file mode 100644
 index 0000000..b4962d3

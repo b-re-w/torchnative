@@ -309,6 +309,15 @@ def test_a_half_precision_weight_multiplies_like_the_widened_one():
     assert torch.equal(torch._C._quantized_linear(x, half), torch.full((1, 6), 1.0001))
 
 
+def test_rows_taken_four_together_have_the_bits_of_rows_taken_alone():
+    """Issue #613: the `q6_k` kernel for four rows adds its sums in another order, as integers."""
+    weight = torch.randn(7, 2560) * (10.0 ** torch.arange(-3.0, 4.0))[:, None]
+    whole = torch._C._quantize(weight, "q6_k")
+    for x in (torch.randn(1, 2560), torch.randn(3, 2560) * 100, torch.ones(1, 2560)):
+        alone = [torch._C._quantized_linear(x, torch._C._quantize(row[None], "q6_k")) for row in weight]
+        assert torch.equal(torch._C._quantized_linear(x, whole), torch.cat(alone, -1))
+
+
 def test_refusals():
     table = torch.nn.Embedding(8, 32)
     _raises(ValueError, lambda: QuantizedEmbedding.over(table, torch._C._quantize(torch.randn(4, 32), "q8_0")), "shape")
