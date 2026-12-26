@@ -1345,6 +1345,25 @@ def _caller_chose_a_cache(model, kwargs):
     return False
 
 
+def _generate_with_drafts(model, gen, args, kwargs):
+    """`generate` that checks drafted tokens (#623), on a static cache unless the caller chose another."""
+    if not _caller_chose_a_cache(model, kwargs):
+        config = model.config.get_text_config(decoder=True)
+        kwargs["past_key_values"] = static_cache(config, config.max_position_embeddings)  # grows with the tokens
+    cache = kwargs.get("past_key_values")
+    if cache is None or not _drafting.let_crop(cache):
+        return gen(*args, **kwargs)
+    prepare = vars(model).get("prepare_inputs_for_generation")
+    if prepare is None:
+        model.prepare_inputs_for_generation = _with_room(model.prepare_inputs_for_generation)
+    try:
+        with _drafting.drafting(model, cache, kwargs.get("assistant_model")):
+            return gen(*args, **kwargs)
+    finally:
+        if prepare is None:
+            del model.prepare_inputs_for_generation
+
+
 def _install_static_cache_default(model):
     """`generate` on a compiled module uses transformers' `StaticCache` by default.
 
@@ -1364,6 +1383,8 @@ def _install_static_cache_default(model):
 
     @functools.wraps(gen)
     def generate(*args, **kwargs):
+        if _drafting.wanted(model, kwargs):
+            return _generate_with_drafts(model, gen, args, kwargs)
         if not _caller_chose_a_cache(model, kwargs):
             kwargs["cache_implementation"] = "static"
         return gen(*args, **kwargs)
@@ -1472,7 +1493,8 @@ def attach_to_module(model, *, backend=None, resolution=None, graph_runs_on=None
     return model
 
 
-from .background import in_background, static_cache  # noqa: E402
+from . import drafting as _drafting  # noqa: E402
+from .background import _with_room, in_background, static_cache  # noqa: E402
 
 
 def compile(model_or_fn=None, *, backend="eager", monitor_roots=None, **options):
