@@ -11691,8 +11691,9 @@ pub(crate) fn silu_mul(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Tensor> 
 /// (the scalar `arith_scalar` builds), `sqrt`, `1 / r` (`recip`), `x * inv`,
 /// then times the weight. What is saved is seven intermediate tensors, not any
 /// arithmetic; tests/export/test_compile_replay.py holds it to the chain bit
-/// for bit.
-pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64) -> candle_core::Result<Option<Tensor>> {
+/// for bit. With `power` the inverse root was spelled `pow(m, -0.5)`, as Gemma
+/// does, and is taken as `pow_tensor_scalar` takes it: in `f64`, narrowed once.
+pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64, power: bool) -> candle_core::Result<Option<Tensor>> {
     use candle_core::cpu::kernels::VecOps;
     let n = *xt.dims().last().unwrap_or(&0);
     if n == 0 || wt.dims() != [n] {
@@ -11731,12 +11732,17 @@ pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64) -> candle_core::
     // as the chain takes them: on Apple that is Accelerate's `vvsqrtf`, which
     // is not `f32::sqrt` in the last bit.
     let rows = shifted.len();
-    let roots = Tensor::from_vec(shifted, rows, xt.device())?.sqrt()?.to_vec1::<f32>()?;
+    let inverses = if power {
+        shifted.iter().map(|&v| (v as f64).powf(-0.5) as f32).collect()
+    } else {
+        let mut roots = Tensor::from_vec(shifted, rows, xt.device())?.sqrt()?.to_vec1::<f32>()?;
+        roots.iter_mut().for_each(|root| *root = root.recip());
+        roots
+    };
     let mut out = vec![0f32; x.len()];
     crate::host_rows::split_out(&mut out, n, split, |first, part| {
-        let rows = x[first * n..].chunks_exact(n).zip(&roots[first..]);
-        for (dst, (row, &root)) in part.chunks_exact_mut(n).zip(rows) {
-            let inv = root.recip();
+        let rows = x[first * n..].chunks_exact(n).zip(&inverses[first..]);
+        for (dst, (row, &inv)) in part.chunks_exact_mut(n).zip(rows) {
             for ((d, &v), &g) in dst.iter_mut().zip(row).zip(&w) {
                 *d = (v * inv) * g;
             }
@@ -11772,6 +11778,7 @@ pub(crate) fn rms_norm_f32_fused(
     weight: &PyTensorBase,
     eps: f64,
     weight_first: bool,
+    power: bool,
 ) -> PyResult<Result<Py<PyAny>, String>> {
     const OP: &str = "aten.mul.Tensor (fused RMSNorm)";
     if crate::tensor::grad_enabled_flag() {
@@ -11787,7 +11794,7 @@ pub(crate) fn rms_norm_f32_fused(
         _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
     };
     #[cfg(target_vendor = "apple")]
-    if xt.device().is_metal() {
+    if xt.device().is_metal() && !power {
         return match crate::fused_metal::rms_norm(&xt, &wt, eps) {
             Err(why) => Ok(Err(why)),
             Ok(done) => {
@@ -11812,9 +11819,12 @@ pub(crate) fn rms_norm_f32_fused(
     let storage = candle_core::DType::F32;
     let err = |e| candle_err(OP, e);
     let tag = TorchDType::Float32;
-    if let Some(out) = rms_norm_rows(&xt, &wt, eps).map_err(err)? {
+    if let Some(out) = rms_norm_rows(&xt, &wt, eps, power).map_err(err)? {
         let out = finish(py, out, tag)?;
         return Ok(Ok(crate::tensor::promote(py, out)?));
+    }
+    if power {
+        return Ok(Err("the weight is not one row as long as the input's".to_owned()));
     }
     let squared = xt.mul(xt).map_err(err)?;
     let mean = squared

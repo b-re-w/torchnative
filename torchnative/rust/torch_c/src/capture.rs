@@ -2521,12 +2521,15 @@ pub(crate) struct SiluMul {
 
 /// `pow(x, 2)`, `mean(-1, keepdim)`, `add(eps)`, `rsqrt`, `mul(x, r)`,
 /// `mul(weight, y)` over one `float32` tensor, matched in the recorded graph.
+/// Gemma spells the `rsqrt` as `pow(m, -0.5)`.
 pub(crate) struct RmsNorm {
     /// The five nodes folded in: pow, mean, add, rsqrt, and the product with x.
     pub(crate) inner: [usize; 5],
     pub(crate) x: Ref,
     pub(crate) weight: Ref,
     pub(crate) eps: f64,
+    /// Whether the inverse root was recorded `pow(m, -0.5)` (else `rsqrt`).
+    pub(crate) power: bool,
     /// Whether the last product was recorded `weight * y` (else `y * weight`).
     pub(crate) weight_first: bool,
 }
@@ -4129,7 +4132,14 @@ fn match_rms_norm(
     }
     .ok_or_else(|| format!("add node {a} adds something other than a Python float"))?;
 
-    let rs = sole(a, "aten.rsqrt.default")?;
+    let power = matches!(consumers[a].as_slice(), [one] if nodes[*one].op == "aten.pow.Tensor_Scalar");
+    let rs = sole(a, if power { "aten.pow.Tensor_Scalar" } else { "aten.rsqrt.default" })?;
+    if power {
+        match arg_at(&nodes[rs], 1, "exponent") {
+            Some(Arg::Literal(e)) if e.bind(py).extract::<f64>().is_ok_and(|e| e == -0.5) => {}
+            _ => return Err(format!("pow node {rs} is not pow(mean, -0.5)")),
+        }
+    }
     if node_of(arg_at(&nodes[rs], 0, "self")) != Some(a) {
         return Err(format!("rsqrt node {rs} does not read the add"));
     }
@@ -4170,7 +4180,7 @@ fn match_rms_norm(
         }
     }
     Ok(Found {
-        plan: RmsNorm { inner: [p, m, a, rs, m1], x, weight, eps, weight_first },
+        plan: RmsNorm { inner: [p, m, a, rs, m1], x, weight, eps, power, weight_first },
         last: m2,
     })
 }
@@ -5169,7 +5179,7 @@ impl PyCaptureTrace {
             note_fallback("an operand is not a tensor");
             return Ok(None);
         };
-        match crate::aten::rms_norm_f32_fused(py, &x, &weight, fused.eps, fused.weight_first)? {
+        match crate::aten::rms_norm_f32_fused(py, &x, &weight, fused.eps, fused.weight_first, fused.power)? {
             Ok(out) => Ok(Some(out)),
             Err(reason) => {
                 note_fallback(&reason);
