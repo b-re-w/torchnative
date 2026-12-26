@@ -357,6 +357,70 @@ fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Re
     }
 }
 
+/// The dense route on Apple (issue #610): each thread takes a tile of the weight
+/// at a time, dequantises it into a buffer that stays in the cache, and adds the
+/// tile's product to the output. The whole weight as floats is several times
+/// the cache, and writing and reading it cost more than multiplying a prompt of
+/// 128 rows. The tiles depend on the shapes only, not on the threads.
+#[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Result<Vec<f32>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    extern "C" {
+        // Accelerate's, which candle links: the BLAS symbol, by reference and by columns.
+        fn sgemm_(
+            transa: *const u8, transb: *const u8, m: *const i32, n: *const i32, k: *const i32, alpha: *const f32,
+            a: *const f32, lda: *const i32, b: *const f32, ldb: *const i32, beta: *const f32, c: *mut f32, ldc: *const i32,
+        );
+    }
+    /// Columns of a tile: whole blocks of every format.
+    const WIDTH: usize = 768;
+    thread_local! {
+        static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let rows = x.len() / k;
+    // A longer prompt pays for a larger tile: the GEMM packs `x` once for each.
+    let height = if rows < 256 { 128 } else { 256 };
+    let mut out = vec![0f32; rows * n];
+    let (next, failed) = (AtomicUsize::new(0), std::sync::Mutex::new(None));
+    let out_ptr = out.as_mut_ptr() as usize;
+    candle_core::utils::barrier_pool().execute(|_| {
+        TILE.with_borrow_mut(|tile| {
+            tile.resize(height * WIDTH, 0.0);
+            loop {
+                let start = next.fetch_add(height, Ordering::Relaxed);
+                if start >= n {
+                    return;
+                }
+                let high = height.min(n - start);
+                for from in (0..k).step_by(WIDTH) {
+                    let width = WIDTH.min(k - from);
+                    let tile = &mut tile[..high * width];
+                    if let Err(e) = q.dequantize_tile(start, from, width, tile) {
+                        *failed.lock().unwrap() = Some(e);
+                        return;
+                    }
+                    let beta = if from == 0 { 0f32 } else { 1f32 };
+                    // SAFETY: by columns, the tile is `width x high`, `x` from `from` on
+                    // `k x rows`, and the output from `start` on `n x rows`, all inside
+                    // their buffers. No other thread has these `high` columns of the
+                    // output, which outlives `execute`.
+                    unsafe {
+                        sgemm_(
+                            &b'T', &b'N', &(high as i32), &(rows as i32), &(width as i32), &1f32,
+                            tile.as_ptr(), &(width as i32), x.as_ptr().add(from), &(k as i32),
+                            &beta, (out_ptr as *mut f32).add(start), &(n as i32),
+                        );
+                    }
+                }
+            }
+        })
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
+}
+
 /// Which prefill route an interleaved Q4_0/Q8_0 weight takes: `int` (QMatMul's
 /// four-row `sdot`/`smmla` tiles, the decode path's own bits) or `dense`
 /// (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL` picks one; the
@@ -418,10 +482,20 @@ pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core
         // activation is not quantised at all. The result is not the decode
         // path's bits (no activation rounding), which is the trade the issue
         // asked for; tokens are checked by the bench.
-        let w = dequantize_parallel(q, out_features, in_features)?;
-        let x2 = x.reshape((rows, in_features))?;
         let mut dims = x.dims().to_vec();
         *dims.last_mut().unwrap() = out_features;
+        #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+        {
+            let (guard, layout) = x.storage_and_layout();
+            if let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) =
+                (&*guard, layout.contiguous_offsets())
+            {
+                let out = multiply_tiles(q, &data[from..to], out_features, in_features)?;
+                return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
+            }
+        }
+        let w = dequantize_parallel(q, out_features, in_features)?;
+        let x2 = x.reshape((rows, in_features))?;
         x2.matmul(&w.t()?)?.reshape(dims)
     } else {
         let mm = QMatMul::from_arc(Arc::clone(q))?;
