@@ -129,6 +129,13 @@ def test_a_table_left_in_its_file_takes_no_memory():
         grown = (charged() - start) / 2**20
         assert grown < 16, f"{grown:.0f} MB for rows of a table in a file"
         del table
+        if torch._C._quantized_rows_kernel() != "ggml":
+            start = charged()
+            weight = torch._C._quantized_mapped(path, 0, (rows, cols), "q8_0", False, True)
+            assert torch._C._quantized_linear(torch.ones(1, cols), weight, None).shape == (1, rows)
+            grown = (charged() - start) / 2**20
+            assert grown < 16, f"{grown:.0f} MB for a weight in the kernels' order in a file"
+            del weight
 
 
 def test_quantising_a_tied_head_leaves_one_table():
