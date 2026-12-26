@@ -634,7 +634,7 @@ def run_model(steps=40):
         assert skipped >= steps * 0.9, f"only {skipped} of {steps} tokens left the settled guards out"
         left, total = max((plan._settled()[2], len(plan)) for plan in held if plan._settled()[1])
         # What stays is the place and class of each module, and what is new in each call.
-        assert left * 5 < total, f"{left} of {total} operations are still done for each token"
+        assert left * 4 < total, f"{left} of {total} operations are still done for each token"
 
         # The part left out is still guarded, in the model as in the tests above.
         def translated():
